@@ -38,10 +38,24 @@ description: >-
 
 | 文件 | 职责 |
 |---|---|
-| `scripts/eda_client.py` | CLI 自动探测、`doctor`/`mode query` 健康检查、可见窗口会话生命周期管理、`--code-file` 安全注入 |
-| `scripts/sch_ops.py` | 原理图身份三元组解析、立创库查件（`getByLcscIds` / `search`）、批量摆件/读引脚几何/画导线/放电源地与网络标签 |
-| `scripts/sch_save_verify.py` | 原生保存 + 双屏障 + `.eprj3` 磁盘核验 + 后置一致性对账 + 后置 PNG 截图导出 |
-| `scripts/sch_smoke_test.py` | 端到端实机验证脚本（含正常窗口与最小化窗口截图测试、跨会话重开落盘复核） |
+| `scripts/eda_client.py` | L1：CLI 自动探测、`doctor`/`mode query` 健康检查、可见窗口会话生命周期管理、`--code-file` 安全注入 |
+| `scripts/sch_ops.py` | L1：原理图身份三元组解析、立创库查件（`getByLcscIds` / `search`）、批量摆件/读引脚几何/画导线/放电源地与网络标签 |
+| `scripts/sch_save_verify.py` | L1：原生保存 + 双屏障 + `.eprj3` 磁盘核验 + 后置一致性对账 + 后置离屏 PNG 截图导出 |
+| `scripts/sch_truth_pull.py` | **脉冲 1**：批量拉取本板器件的真实库信息与 `LIB_Symbol.getGeometry`（包围盒 + 引脚相对坐标）缓存至 `truth_cache.json` |
+| `scripts/sch_lint_forward.py` | **L2 正向预检**：纯 Python 毫秒级写前硬拦截（器件包围盒重合、斜线、导线共线重叠、误踩异网引脚、位号重复、悬空网络告警） |
+| `scripts/sch_drc_audit.py` | **L2 反向终审**：保存后执行 `SCH_Netlist.getNetlist('JLCEDA')` 逐脚网表对账（含断路/异网短路检测）+ `SCH_Drc.check` 原生 DRC |
+| `scripts/sch_pipeline.py` | **端到端总控入口**：一键串联 `脉冲 1 → L2 离线正向硬拦截 → 脉冲 2 写入原生保存 → 反向网表对账 + 原生 DRC → 后置截图` |
+| `scripts/sch_smoke_test.py` | L1 基础连通性冒烟测试脚本 |
+
+## 推荐标准工作流（脉冲式同步）
+
+```bash
+# 1. 仅拉真相 + 纯离线 L2 正向预检（毫秒级迭代，零写盘）
+python schematic/scripts/sch_pipeline.py --spec board_spec.json --out ./out --lint-only
+
+# 2. 离线 100% 绿灯后，执行完整脉冲 2 写入 + 原生保存 + 反向网表对账 + 官方 DRC + 后置截图
+python schematic/scripts/sch_pipeline.py --spec board_spec.json --out ./out --create-project MyBoard --keep-open
+```
 
 ## 快速调用示例
 

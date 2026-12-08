@@ -1,0 +1,321 @@
+"""
+MyEDA Schematic L2 - Hybrid Pulse Sync End-to-End Pipeline (sch_pipeline.py)
+串联完整的脉冲式原理图闭环流水线：
+  [脉冲 1] 拉真相：按需拉取本板真实库器件与符号包围盒/引脚坐标 -> truth_cache.json
+  [离线核心循环] L2 正向预检：毫秒级几何防重合 + 正交/防共线重叠 + 防误踩引脚 + 悬空网络检测
+                 → 只要存在 ERROR 即硬阻断退出（exit 2），绝不污染 EDA 工程！
+  [脉冲 2] 写入 + 原生保存 + 磁盘核验（严格要求 HALF_OFFLINE / OFFLINE 本地 .eprj3）
+  [后置终审] L2 反向网表对账（SCH_Netlist）+ 官方原生 DRC（SCH_Drc）+ 后置高清 PNG 截图
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from eda_client import EdaCliClient, EdaCliError
+from sch_drc_audit import run_drc_and_netlist_audit
+from sch_lint_forward import lint_schematic_spec
+from sch_ops import apply_schematic_ops, ensure_schematic_identity, get_runtime_env
+from sch_save_verify import (
+    export_post_save_screenshot,
+    native_save_and_persist,
+    verify_post_save_consistency,
+)
+from sch_truth_pull import _part_cache_key, pull_truth_for_spec
+
+
+def _build_ops_from_spec(spec: Dict[str, Any], truth_cache: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Compile validated schematic_spec.json + truth_cache.json into L1 apply_schematic_ops list."""
+    truth_parts = truth_cache.get("parts") or {}
+    ops: List[Dict[str, Any]] = []
+
+    for comp in spec.get("components") or []:
+        pkey = _part_cache_key(comp)
+        dev = truth_parts[pkey]["device"]
+        op: Dict[str, Any] = {
+            "op": "add_component",
+            "ref": comp.get("ref") or comp.get("designator"),
+            "libraryUuid": dev["libraryUuid"],
+            "name": dev["name"],
+            "x": comp["x"],
+            "y": comp["y"],
+        }
+        for opt_k in ("designator", "rotation", "mirror", "subPartName", "properties"):
+            if opt_k in comp and comp[opt_k] is not None:
+                op[opt_k] = comp[opt_k]
+        ops.append(op)
+
+    for wire in spec.get("wires") or []:
+        op = {"op": "add_wire", "line": wire["line"]}
+        if wire.get("net"):
+            op["net"] = wire["net"]
+        ops.append(op)
+
+    for nf in spec.get("netFlags") or []:
+        op = {"op": "add_net_flag", "type": nf["type"], "net": nf["net"]}
+        if "point" in nf:
+            op["point"] = nf["point"]
+        else:
+            op["x"] = nf["x"]
+            op["y"] = nf["y"]
+        for opt_k in ("rotation", "mirror"):
+            if opt_k in nf and nf[opt_k] is not None:
+                op[opt_k] = nf[opt_k]
+        ops.append(op)
+
+    for nl in spec.get("netLabels") or []:
+        op = {"op": "add_net_label", "net": nl["net"]}
+        if "point" in nl:
+            op["point"] = nl["point"]
+        else:
+            op["x"] = nl["x"]
+            op["y"] = nl["y"]
+        for opt_k in ("rotation", "mirror"):
+            if opt_k in nl and nl[opt_k] is not None:
+                op[opt_k] = nl[opt_k]
+        ops.append(op)
+
+    return ops
+
+
+def _create_local_project(client: EdaCliClient, session_id: str, project_name: str, env: Dict[str, Any]) -> Dict[str, Any]:
+    js = """
+    const { projectName } = __CLI__.args;
+    const sleep = (ms) => new Promise(r => eda.sys_Timer.setTimeoutTimer('myeda-cp-' + Math.random(), ms, r));
+    const safeSlug = projectName.replace(/[^a-zA-Z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || ('myeda-' + Date.now());
+    const projUuid = await eda.dmt_Project.createProject(
+      projectName,
+      safeSlug,
+      undefined,
+      undefined,
+      'Created by MyEDA schematic pipeline',
+      undefined,
+      'eprj3'
+    );
+    if (!projUuid) throw new Error('CREATE_PROJECT_FAILED');
+    await sleep(1500);
+    await eda.dmt_Project.openProject(projUuid);
+    await eda.dmt_Project.waitForReady(projUuid, 60000);
+    const info = await eda.dmt_Project.getCurrentProjectInfo();
+    return { projUuid, friendly: projectName, projName: safeSlug, info };
+    """
+    proj = client.invoke_js(session_id, js, args={"projectName": project_name}, timeout_ms=90000)
+
+    # Locate the actual .eprj3 manifest on local disk
+    eprj_file: Optional[Path] = None
+    roots = (env.get("paths") or {}).get("projects") or []
+    if isinstance(roots, str):
+        roots = [roots]
+    for r in roots:
+        rp = Path(r)
+        if not rp.exists():
+            continue
+        for cand in rp.rglob("*.eprj3"):
+            if proj["friendly"] in cand.as_posix() or proj["projName"] in cand.as_posix():
+                eprj_file = cand
+                break
+        if eprj_file:
+            break
+    proj["eprj3Path"] = eprj_file.as_posix() if eprj_file else None
+    return proj
+
+
+def run_pipeline(
+    spec_path: Path,
+    out_dir: Path,
+    truth_cache_path: Optional[Path] = None,
+    refresh_truth: bool = False,
+    project_path: Optional[str] = None,
+    create_project_name: Optional[str] = None,
+    lint_only: bool = False,
+    strict: bool = False,
+    headless: bool = False,
+    keep_open: bool = False,
+    allow_online: bool = False,
+) -> Dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    cache_path = truth_cache_path or (out_dir / "truth_cache.json")
+
+    report: Dict[str, Any] = {
+        "spec": spec_path.as_posix(),
+        "truthCache": cache_path.as_posix(),
+        "stages": {},
+    }
+
+    # --- Pulse 1: Truth Pull ---
+    if refresh_truth or not cache_path.exists():
+        truth = pull_truth_for_spec(spec_path, cache_path, headless=headless)
+        report["stages"]["pulse1Truth"] = {
+            "source": "fresh_pull",
+            "ok": truth.get("ok"),
+            "pulledCount": truth.get("pulledCount"),
+            "errors": truth.get("errors"),
+        }
+    else:
+        truth = json.loads(cache_path.read_text(encoding="utf-8"))
+        report["stages"]["pulse1Truth"] = {
+            "source": "cached",
+            "ok": truth.get("ok", True),
+            "pulledCount": len(truth.get("parts") or {}),
+        }
+
+    # --- L2 Forward Offline Lint (Hard Gate) ---
+    lint_res = lint_schematic_spec(spec, truth, strict=strict)
+    report["stages"]["l2ForwardLint"] = lint_res
+    if not lint_res["ok"]:
+        report["ok"] = False
+        report["blockedAt"] = "l2ForwardLint"
+        return report
+
+    if lint_only:
+        report["ok"] = True
+        report["stoppedAt"] = "lint_only"
+        return report
+
+    # --- Pulse 2: Write + Native Save + Disk Check + Post-Save Audit & Screenshot ---
+    client = EdaCliClient()
+    health = client.health_check()
+    run_mode = (health.get("mode") or {}).get("mode", "")
+    report["stages"]["health"] = {
+        "version": (health.get("detection") or {}).get("version"),
+        "mode": run_mode,
+    }
+    if run_mode == "ONLINE" and not allow_online:
+        raise EdaCliError(
+            "ONLINE_MODE_BLOCKED",
+            "Client is in ONLINE mode. Switch to HALF_OFFLINE/OFFLINE for reliable local .eprj3 wire persistence (or pass --allow-online to override).",
+            health["mode"],
+        )
+
+    ops = _build_ops_from_spec(spec, truth)
+    local_eprj_path: Optional[Path] = Path(project_path).expanduser().resolve() if project_path else None
+
+    with client.session(project_path=local_eprj_path, headless=headless, keep_open=keep_open) as sess:
+        sid = str(sess["sessionId"])
+        env = get_runtime_env(client, sid)
+
+        if not local_eprj_path:
+            pname = create_project_name or str(spec.get("projectName") or f"MyEDA_Sch_{spec_path.stem}")
+            created_proj = _create_local_project(client, sid, pname, env)
+            report["stages"]["project"] = created_proj
+            if created_proj.get("eprj3Path"):
+                local_eprj_path = Path(created_proj["eprj3Path"])
+        else:
+            report["stages"]["project"] = {"eprj3Path": local_eprj_path.as_posix()}
+
+        identity = ensure_schematic_identity(client, sid, create_if_empty=True)
+        report["stages"]["identity"] = identity
+
+        batch = apply_schematic_ops(client, sid, identity, ops)
+        report["stages"]["pulse2Write"] = batch["counts"]
+
+        # Native Save + Dual Persist Barriers + Disk Check
+        disk_root = local_eprj_path.parent if (local_eprj_path and local_eprj_path.is_file()) else local_eprj_path
+        save_res = native_save_and_persist(
+            client=client,
+            session_id=sid,
+            identity=identity,
+            project_path=disk_root,
+        )
+        report["stages"]["nativeSave"] = {
+            "ok": save_res["ok"],
+            "saved": save_res["saveResult"]["saved"],
+            "prePersist": save_res["saveResult"]["prePersist"],
+            "postPersist": save_res["saveResult"]["postPersist"],
+            "diskAfter": save_res["diskAfter"],
+        }
+
+        # Post-Save Consistency Verification
+        verify_res = verify_post_save_consistency(
+            client=client,
+            session_id=sid,
+            identity=identity,
+            expected_components=batch["created"]["components"],
+            expected_min_wires=len(spec.get("wires") or []),
+            expected_min_net_flags=len(spec.get("netFlags") or []),
+        )
+        report["stages"]["postSaveConsistency"] = {
+            "ok": verify_res["ok"],
+            "counts": verify_res["counts"],
+            "issues": verify_res["issues"],
+        }
+
+        # Post-Save L2 Reverse Netlist Audit + Official DRC
+        audit_res = run_drc_and_netlist_audit(
+            client=client,
+            session_id=sid,
+            expected_nets=spec.get("expectedNets"),
+            strict_drc=strict,
+        )
+        report["stages"]["l2ReverseAuditAndDrc"] = audit_res
+
+        # Post-Save High-Res PNG Screenshot (strictly AFTER save!)
+        png_path = out_dir / f"{spec_path.stem}_post_save.png"
+        shot_res = export_post_save_screenshot(
+            client=client,
+            session_id=sid,
+            identity=identity,
+            output_path=png_path,
+        )
+        report["stages"]["postSaveScreenshot"] = shot_res
+
+    report["eprj3Path"] = local_eprj_path.as_posix() if local_eprj_path else None
+    report["ok"] = bool(
+        save_res["ok"]
+        and verify_res["ok"]
+        and audit_res["ok"]
+        and shot_res["ok"]
+    )
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="MyEDA Schematic Hybrid Pulse Sync Pipeline (Pulse 1 + L2 + Pulse 2)")
+    parser.add_argument("--spec", required=True, help="Path to schematic_spec.json")
+    parser.add_argument("--out", required=True, help="Output directory for truth cache, report, and post-save PNG")
+    parser.add_argument("--truth-cache", default=None, help="Optional existing truth_cache.json path")
+    parser.add_argument("--refresh-truth", action="store_true", help="Force re-pulling truth_cache.json")
+    parser.add_argument("--project", default=None, help="Existing local .eprj3 file path")
+    parser.add_argument("--create-project", default=None, help="Name for a new local .eprj3 project (when --project omitted)")
+    parser.add_argument("--lint-only", action="store_true", help="Run Pulse 1 (if needed) + L2 offline forward lint only")
+    parser.add_argument("--strict", action="store_true", help="Treat warnings as blocking errors")
+    parser.add_argument("--headless", action="store_true", help="Run headless instead of visible window")
+    parser.add_argument("--keep-open", action="store_true", help="Keep visible window open after completion")
+    parser.add_argument("--allow-online", action="store_true", help="Bypass ONLINE mode safety guard")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out).expanduser().resolve()
+    res = run_pipeline(
+        spec_path=Path(args.spec).expanduser().resolve(),
+        out_dir=out_dir,
+        truth_cache_path=Path(args.truth_cache).expanduser().resolve() if args.truth_cache else None,
+        refresh_truth=args.refresh_truth,
+        project_path=args.project,
+        create_project_name=args.create_project,
+        lint_only=args.lint_only,
+        strict=args.strict,
+        headless=args.headless,
+        keep_open=args.keep_open,
+        allow_online=args.allow_online,
+    )
+    (out_dir / "pipeline_report.json").write_text(
+        json.dumps(res, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    if res.get("ok"):
+        return 0
+    return 2 if res.get("blockedAt") == "l2ForwardLint" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
