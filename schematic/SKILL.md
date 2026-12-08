@@ -7,9 +7,20 @@ description: >-
   双屏障落盘校验 + 严格后置的一致性反读与高清截图导出。
 ---
 
-# MyEDA 原理图模块（L1 执行底座）
+# MyEDA 原理图模块（L1 底座 + L2 硬约束 + L3 分阶段软引导）
 
-本模块专门负责 **原理图（Schematic）** 的底层执行、原生保存与一致性核验，与后续 PCB 模块物理分离。
+本模块专门负责 **原理图（Schematic）** 的全流程设计、硬约束拦截、原生保存与分块视觉热修，与后续 PCB 模块物理分离。
+
+## L3 分阶段软引导（按当前阶段按需读取，避免上下文稀释）
+
+执行原理图任务时，**不要一次性把全部细节塞进脑子**，请严格按当前所处阶段读取对应的精简提示卡（每份仅 ~35 行），或运行 `python schematic/scripts/sch_stage_guide.py --stage <stage>`：
+
+| 阶段 | 提示卡 | 触发时机 |
+|---|---|---|
+| **1. 构图规划期** | [prompts/01_planning.md](prompts/01_planning.md) | 拆功能模块、跑脉冲 1 拉真相、排 A4 满铺方框与框内就近布局前 |
+| **2. 连线扇出期** | [prompts/02_wiring.md](prompts/02_wiring.md) | 编写 `wires`/`netFlags`/`netLabels`/`noConnect` 前 |
+| **3. 同步保存期** | [prompts/03_sync_save.md](prompts/03_sync_save.md) | 离线 L2 校验绿灯后准备落盘、原生保存与 DRC/网表终审前 |
+| **4. 视觉复核与热修期** | [prompts/04_visual_review.md](prompts/04_visual_review.md) | 保存完成后逐块截高清 PNG 复核，并对单区块精准热修时 |
 
 ## 核心铁律（必须严格遵守）
 
@@ -61,7 +72,9 @@ description: >-
 | `scripts/sch_truth_pull.py` | **脉冲 1**：批量拉取本板器件的真实库信息与 `LIB_Symbol.getGeometry`（包围盒 + 引脚相对坐标）缓存至 `truth_cache.json` |
 | `scripts/sch_lint_forward.py` | **L2 正向预检**：纯 Python 毫秒级写前硬拦截（器件包围盒重合、斜线、导线共线重叠、误踩异网引脚、位号重复、悬空网络告警） |
 | `scripts/sch_drc_audit.py` | **L2 反向终审**：保存后执行 `SCH_Netlist.getNetlist('JLCEDA')` 逐脚网表对账（含断路/异网短路检测）+ `SCH_Drc.check` 原生 DRC |
-| `scripts/sch_pipeline.py` | **端到端总控入口**：一键串联 `脉冲 1 → L2 离线正向硬拦截 → 脉冲 2 写入原生保存 → 反向网表对账 + 原生 DRC → 后置截图` |
+| `scripts/sch_block_inspect.py` | **脉冲 3 分块复核与热修**：按 `blocks` 坐标导出单区块完整高清 PNG（`capture`），以及仅清空重绘单个问题区块（`patch --block <id>`） |
+| `scripts/sch_stage_guide.py` | **L3 分阶段软引导**：按阶段输出轻量提示卡（`prompts/01~04`），并与 L2 报错码联动输出精准修复指引 |
+| `scripts/sch_pipeline.py` | **端到端总控入口**：一键串联 `脉冲 1 → L2 离线正向硬拦截(+L3指引) → 脉冲 2 写入原生保存 → 反向网表对账 + 原生 DRC → 后置截图`（默认保留可见窗口） |
 | `scripts/sch_smoke_test.py` | L1 基础连通性冒烟测试脚本 |
 
 ## 推荐标准工作流（脉冲式同步）

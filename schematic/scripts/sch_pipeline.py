@@ -34,6 +34,7 @@ from sch_save_verify import (
     native_save_and_persist,
     verify_post_save_consistency,
 )
+from sch_stage_guide import get_hints_for_lint
 from sch_truth_pull import _part_cache_key, pull_truth_for_spec
 
 
@@ -297,9 +298,12 @@ def run_pipeline(
             "pulledCount": len(truth.get("parts") or {}),
         }
 
-    # --- L2 Forward Offline Lint (Hard Gate) ---
+    # --- L2 Forward Offline Lint (Hard Gate) + L3 Actionable Hints ---
     lint_res = lint_schematic_spec(spec, truth, strict=strict)
     report["stages"]["l2ForwardLint"] = lint_res
+    l3_hints = get_hints_for_lint(lint_res)
+    if l3_hints:
+        report["stages"]["l3Hints"] = l3_hints
     if not lint_res["ok"]:
         report["ok"] = False
         report["blockedAt"] = "l2ForwardLint"

@@ -76,13 +76,30 @@ def ensure_schematic_identity(
     if (!schematics || schematics.length === 0) {
       throw new Error('NO_SCHEMATIC_IN_PROJECT');
     }
-    const targetSch = schematicName
+    let targetSch = schematicName
       ? schematics.find(s => s.name === schematicName)
       : schematics[0];
     if (!targetSch) {
       throw new Error(`SCHEMATIC_NOT_FOUND: ${schematicName}`);
     }
-    const pages = targetSch.page || [];
+    let pages = targetSch.page || [];
+    for (let pi = 0; pi < 6 && pages.length === 0; pi++) {
+      await sleep(800);
+      schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
+      targetSch = schematicName
+        ? (schematics || []).find(s => s.name === schematicName)
+        : (schematics || [])[0];
+      pages = (targetSch && targetSch.page) || [];
+    }
+    if (pages.length === 0 && createIfEmpty && targetSch) {
+      await eda.dmt_Schematic.createSchematicPage(targetSch.uuid);
+      await eda.dmt_Project.waitForReady(projectInfo.uuid, 60000);
+      schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
+      targetSch = schematicName
+        ? (schematics || []).find(s => s.name === schematicName)
+        : (schematics || [])[0];
+      pages = (targetSch && targetSch.page) || [];
+    }
     if (pages.length === 0) {
       throw new Error(`NO_PAGE_IN_SCHEMATIC: ${targetSch.name}`);
     }

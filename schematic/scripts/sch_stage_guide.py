@@ -1,0 +1,159 @@
+"""
+MyEDA Schematic L3 - Progressive Stage Guide & Error-to-Hint Mapper (sch_stage_guide.py)
+轻量按需阶段软引导器（零第三方依赖）：
+1. CLI 按当前阶段只输出对应的一份精简提示卡（30~40行），避免上下文膨胀稀释注意力：
+     python sch_stage_guide.py --stage planning|wiring|sync|review
+2. 与 L2 硬约束联动：当 sch_lint_forward.py 拦截到错误码时，自动附加对应阶段的一句话修复指引，
+   让轻量/低成本模型（DeepSeek / Flash / MiniMax 等）一击修准、少走弯路。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
+
+STAGE_FILES: Dict[str, str] = {
+    "planning": "01_planning.md",
+    "wiring": "02_wiring.md",
+    "sync": "03_sync_save.md",
+    "review": "04_visual_review.md",
+}
+
+ERROR_HINTS: Dict[str, Dict[str, str]] = {
+    "MISSING_TRUTH": {
+        "stage": "planning",
+        "hint": "先运行 sch_truth_pull.py（脉冲 1）按 LCSC C 编号拉取真实器件几何至 truth_cache.json，绝不盲猜引脚。",
+    },
+    "COMPONENT_BODY_OVERLAP": {
+        "stage": "planning",
+        "hint": "拉开冲突器件坐标，参考 truth_cache.json 中的 bodyBBox 留足 ≥20 单位间距。",
+    },
+    "BLOCK_OUT_OF_SHEET": {
+        "stage": "planning",
+        "hint": "方框须严格位于默认 A4 内框 x∈[20,1150], y∈[20,805] 内。",
+    },
+    "BLOCK_OVERLAPS_TITLE_BLOCK": {
+        "stage": "planning",
+        "hint": "避开 A4 右下角标题栏禁区 x∈[455,1165], y∈[5,195]。",
+    },
+    "BLOCK_GUTTER_TOO_WIDE": {
+        "stage": "planning",
+        "hint": "将相邻功能方框间隙收紧至 8~12 单位（80~120mil），版面更紧凑规整。",
+    },
+    "COMPONENT_OUTSIDE_BLOCK": {
+        "stage": "planning",
+        "hint": "将越界器件移回所属方框内安全区（距四边框 ≥10 单位）。",
+    },
+    "COMPONENT_TEXT_OUTSIDE_BLOCK": {
+        "stage": "planning",
+        "hint": "器件位号/型号文字快贴到方框边线，将该器件向框内微移 10~20 单位留足呼吸空间。",
+    },
+    "NON_ORTHOGONAL_WIRE": {
+        "stage": "wiring",
+        "hint": "将斜线拆为水平+垂直正交折线（L 型或 Z 型）。",
+    },
+    "WIRE_COLLINEAR_OVERLAP": {
+        "stage": "wiring",
+        "hint": "错开共线重叠的两条导线，或在交点处合并为同一连通网络。",
+    },
+    "WIRE_CROSSES_COMPONENT_BODY": {
+        "stage": "wiring",
+        "hint": "绕开器件本体包围盒外部走线，禁止绿线穿过芯片/阻容身体内部。",
+    },
+    "REDUNDANT_NET_TEXT_ON_WIRE": {
+        "stage": "wiring",
+        "hint": "去掉导线上的 net 字段！只要该连通岛已接电源/地符号或网标，导线本身不要再传 net。",
+    },
+    "NETLABEL_OVERLAPS_COMPONENT": {
+        "stage": "wiring",
+        "hint": "将 NetLabel 锚点移至远离器件引脚编号区的短线空白段（距器件 fullBBox 留足文字宽度）。",
+    },
+    "NETLABEL_OVERLAPS_WIRE": {
+        "stage": "wiring",
+        "hint": "将 NetLabel 移离交叉竖线或相邻线，确保文字区（y+1.5 ~ y+8.5）净空。",
+    },
+    "WIRE_OVERLAPS_COMPONENT_TEXT": {
+        "stage": "wiring",
+        "hint": "绕开器件顶部 Designator 或底部型号文字区（例如开关桥接线抬高至位号上方）。",
+    },
+    "NETFLAG_OVERLAPS_TEXT_OR_CIRCUIT": {
+        "stage": "wiring",
+        "hint": "将电源/地符号移至净空处（Power 上方留 22 单位、Ground 下方留 24 单位），避开网标与导线。",
+    },
+    "NETFLAG_ORIENTATION_INVALID": {
+        "stage": "wiring",
+        "hint": "正电源符号禁止倒立（rotation!=180），地符号一律朝下（rotation=0）。",
+    },
+    "UNCONNECTED_PIN_WITHOUT_NC": {
+        "stage": "wiring",
+        "hint": "给该引脚连线，若确实不用则显式加入 spec.noConnect（如 [\"U2.3\"]）自动打绿叉。",
+    },
+    "SINGLE_ENDED_NET": {
+        "stage": "wiring",
+        "hint": "检查网标拼写是否一致（如 UART_TX vs UART_TXD）；若确为单端外引信号请列入 spec.externalNets。",
+    },
+    "POWER_RAIL_SHORT": {
+        "stage": "wiring",
+        "hint": "严重电气短路！排查该物理连通岛上误连在一起的不同电源/地网络并断开。",
+    },
+    "OFF_GRID_COORDINATE": {
+        "stage": "wiring",
+        "hint": "将所有坐标对齐至 5 单位（50mil）标准栅格整数倍。",
+    },
+    "FANOUT_STUB_TOO_LONG": {
+        "stage": "wiring",
+        "hint": "缩短单引脚 NetLabel 扇出短线至 40~90 单位，保持紧凑美观。",
+    },
+    "FOUR_WAY_JUNCTION": {
+        "stage": "wiring",
+        "hint": "将 4 线十字交点错开 10~20 单位拆成两个清晰 T 型节点。",
+    },
+}
+
+
+def load_stage_prompt(stage: str) -> str:
+    key = stage.strip().lower()
+    if key not in STAGE_FILES:
+        raise ValueError(f"Unknown stage '{stage}'. Choose from: {list(STAGE_FILES.keys())}")
+    path = PROMPTS_DIR / STAGE_FILES[key]
+    return path.read_text(encoding="utf-8")
+
+
+def get_hints_for_lint(lint_result: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Return deduplicated L3 soft-guidance hints matching the error/warning codes found by L2 lint."""
+    seen_codes: set[str] = set()
+    hints: List[Dict[str, str]] = []
+    for item in (lint_result.get("errors") or []) + (lint_result.get("warnings") or []):
+        code = str(item.get("code") or "")
+        if code and code not in seen_codes and code in ERROR_HINTS:
+            seen_codes.add(code)
+            info = ERROR_HINTS[code]
+            hints.append({
+                "code": code,
+                "stage": info["stage"],
+                "promptFile": f"schematic/prompts/{STAGE_FILES[info['stage']]}",
+                "hint": info["hint"],
+            })
+    return hints
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="MyEDA L3 Progressive Stage Soft-Guidance Reader")
+    parser.add_argument("--stage", choices=list(STAGE_FILES.keys()), required=True, help="Target workflow stage")
+    parser.add_argument("--json", action="store_true", help="Output as JSON")
+    args = parser.parse_args()
+
+    text = load_stage_prompt(args.stage)
+    if args.json:
+        print(json.dumps({"stage": args.stage, "file": STAGE_FILES[args.stage], "content": text}, ensure_ascii=False, indent=2))
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
