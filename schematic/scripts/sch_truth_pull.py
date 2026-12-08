@@ -113,7 +113,9 @@ def pull_truth_in_session(
             name: dev.name,
             supplierId: dev.supplierId || p.lcsc || '',
             symbolUuid,
-            symbolLibraryUuid
+            symbolLibraryUuid,
+            footprintUuid: dev.footprint?.uuid || dev.footprintUuid || null,
+            footprintName: dev.footprint?.name || dev.footprintName || null
           },
           geometry: geometry || null
         };

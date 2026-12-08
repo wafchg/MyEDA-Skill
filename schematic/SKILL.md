@@ -19,7 +19,7 @@ description: >-
 1. **窗口模式与交互**：
    - 默认以 **可见窗口模式（`--headless false`）** 启动，最贴近人工原生操作。
    - 用户可随时最小化窗口或在画布内自由缩放/平移，不影响 `Source API` 绝对坐标写入与保存。
-   - 严禁关闭或中断 `origin: "user"` 的用户自开窗口；CLI 自建会话在任务结束后自动销毁（如需留给用户查看，传 `keep_open=True`）。
+   - 严禁关闭或中断 `origin: "user"` 的用户自开窗口；**`sch_pipeline.py` 默认 `keep_open=True`，保存验收完毕后保留当前可见窗口方便用户直接缩放审阅**（仅批量自动化测试时传 `--close-after` 销毁）。
 2. **统一通过零依赖 Python 封装调用 CLI**：
    - 所有命令通过 `schematic/scripts/eda_client.py` 执行（纯 Python 标准库，绕开 Windows PowerShell 丢 stdout 问题，所有 JS 自动走 `--code-file` 规避 32KB 命令行限制）。
 3. **强制内层 `ok` 校验**：
@@ -30,9 +30,16 @@ description: >-
    - `SCH_SourcePrimitiveWire.add` 传 `net` 会在每段导线上渲染可见网络名文字！因此：**只要同一物理连通导线团上已接电源/地符号（`netFlag`）或显式网标（`netLabel`），导线本身禁止再传 `net`**，避免多个重复网络名文字叠在一起（L2 硬拦截 `REDUNDANT_NET_TEXT_ON_WIRE` / `DUPLICATE_NET_LABEL_ON_SAME_ISLAND`）。
    - 同一紧凑功能模块（如 LDO/DCDC 电源模块）内，优先拉一条干净的底部水平公共地线汇流到 **1 个** `GND` 符号，避免满屏零碎重复地符号（L2 告警 `FRAGMENTED_GROUND_FLAGS`）。
 6. **功能分块边框、右下角标注与防隐形叠字（L2 硬约束）**：
-   - **先分功能模块，再铺满方框，再在框内布局**：在默认 A4 内图框（`x: 20~1150, y: 20~805`）扣除右下角标题栏（`x: 455~1165, y: 5~195`）后的 L 型剩余区域内，用黑色细线无填充矩形（`blocks`）行列对齐铺满，边框间留均匀窄缝。
+   - **先分功能模块，再铺满方框，再在框内布局**：在默认 A4 内图框（`x: 20~1150, y: 20~805`）扣除右下角标题栏（`x: 455~1165, y: 5~195`）后的 L 型剩余区域内，用黑色细线无填充矩形（`blocks`）行列对齐铺满，**相邻方框间隙保持紧凑（建议 `8~12` 单位，即 80~120mil）**。
    - **右下角黑字模块名 + 特殊说明红字注释**：每个方框内部右下角必须用黑色右对齐文字注明模块名称/功能；如有特殊说明，用红色字体（`#FF0000`）写注释。
-   - **硬避让 + 双重防隐形叠层**：所有器件、导线、网符/网标均严禁压框线或压住模块标题/红字注释；保存后必须反读画布全部矩形和文本，严禁出现“表面看是一个字/框、拖动发现多层重合叠加”的问题（`DUPLICATE_STACKED_TEXT_ON_CANVAS` / `DUPLICATE_STACKED_RECT_ON_CANVAS`）。
+   - **全文字真实碰撞体积（硬约束）**：不仅方框标题与红字注释有碰撞体积，**所有网络标签（`netLabel`）和器件位号/型号文字同样拥有碰撞体积**——网络标签允许紧贴在自身宿主水平导线上方，但严禁撞入器件本体/引脚编号区（`NETLABEL_OVERLAPS_COMPONENT`）、严禁压到其它导线（`NETLABEL_OVERLAPS_WIRE`）、严禁网标互相重叠（`NETLABEL_OVERLAPS_TEXT`）；导线严禁穿过器件位号或型号文字区（`WIRE_OVERLAPS_COMPONENT_TEXT`）。
+   - **双重防隐形叠层**：保存后必须反读画布全部矩形和文本，严禁出现“表面看是一个字/框、拖动发现多层重合叠加”的问题（`DUPLICATE_STACKED_TEXT_ON_CANVAS` / `DUPLICATE_STACKED_RECT_ON_CANVAS`）。
+7. **电气完整性、引脚扇出与栅格铁律（L2 硬约束）**：
+   - **未接引脚必打绿叉 `×`**：每个器件的未用引脚必须在 `spec.noConnect` 中显式声明，由 `SCH_SourcePin.setNoConnect` 自动打上绿色 No-Connect 标记（`UNCONNECTED_PIN_WITHOUT_NC`）。
+   - **单片机/排针引脚扇出规范**：一律采用**紧凑短线（40~90 单位，严禁拉得过长 >120）+ 普通蓝色 `NetLabel`（贴于短线上方）**，禁止随意使用双向/单向端口符号（`NetPort`）。
+   - **电源朝上、地朝下 & 严禁异网电源短路**：`Power` 符号禁止倒立（`rotation!=180`），`Ground` 符号一律朝下（`rotation==0`）；严禁不同电源轨或电源与地同岛短接（`POWER_RAIL_SHORT`）。
+   - **单端网络防拼写错误**：除电源/地及 `spec.externalNets` 显式声明的外引信号外，单端网络直接硬阻断（`SINGLE_ENDED_NET`）。
+   - **栅格对齐 & 禁止导线穿器件体**：所有坐标对齐 5 单位（50mil）栅格（`OFF_GRID_COORDINATE`），严禁导线穿过任何器件本体内部（`WIRE_CROSSES_COMPONENT_BODY`）。
    - 必须按以下顺序执行（已固化在 `sch_save_verify.py:save_verify_and_screenshot`）：
      1. `SCH_SourceDocument.waitForPersistReady`（排空源数据写入队列）
      2. `openDocument(pageUuid)` + `waitForDocumentReady(tabId)` + `waitForAllDocsConsistent`

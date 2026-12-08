@@ -203,7 +203,8 @@ def apply_schematic_ops(
       components: [],
       wires: [],
       netFlags: [],
-      netLabels: []
+      netLabels: [],
+      noConnects: []
     };
 
     async function loadPinsForRef(refName) {
@@ -373,6 +374,36 @@ def apply_schematic_ops(
           y: ly
         });
 
+      } else if (op === 'set_no_connect') {
+        const refName = item.ref;
+        const pinQ = String(item.pin);
+        const rec = refMap[refName];
+        if (!rec) throw new Error(`OP[${idx}] set_no_connect unknown ref: ${refName}`);
+        const pins = await loadPinsForRef(refName);
+        const match = pins.find(
+          p =>
+            String(p.pinNumber ?? p.number ?? '') === pinQ ||
+            String(p.pinName ?? p.name ?? '') === pinQ
+        );
+        if (!match || !match.pinId) {
+          throw new Error(`OP[${idx}] set_no_connect pin not found: ${refName}.${pinQ}`);
+        }
+        const res = await eda.sch_SourcePin.setNoConnect({
+          ...baseId,
+          primitiveId: rec.primitiveId,
+          pinId: match.pinId,
+          noConnect: item.noConnect !== false
+        });
+        if (!res || !res.ok) {
+          throw new Error(`OP[${idx}] set_no_connect failed: ${JSON.stringify(res?.error || res)}`);
+        }
+        created.noConnects.push({
+          ref: refName,
+          pin: pinQ,
+          pinId: match.pinId,
+          value: res.value
+        });
+
       } else {
         throw new Error(`OP[${idx}] unsupported op: ${op}`);
       }
@@ -385,7 +416,8 @@ def apply_schematic_ops(
         components: created.components.length,
         wires: created.wires.length,
         netFlags: created.netFlags.length,
-        netLabels: created.netLabels.length
+        netLabels: created.netLabels.length,
+        noConnects: created.noConnects.length
       }
     };
     """

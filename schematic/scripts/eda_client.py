@@ -277,6 +277,21 @@ class EdaCliClient:
         """
         tmp_path: Optional[Path] = None
         try:
+            if args is not None and not isinstance(args, dict):
+                raise ValueError("invoke_js args must be a JSON object (dict)")
+
+            # Embed args directly inside the temp --code-file script via an async IIFE parameter
+            # so large payloads (e.g., 48-pin/144-pin MCUs) NEVER hit Windows 32KB WinError 206!
+            if args is not None:
+                args_json = json.dumps(args, ensure_ascii=False)
+                wrapped_js = (
+                    f"return await (async (__CLI__) => {{\n"
+                    f"{js_code}\n"
+                    f"}})({{ args: {args_json} }});\n"
+                )
+            else:
+                wrapped_js = js_code
+
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 suffix=".js",
@@ -284,7 +299,7 @@ class EdaCliClient:
                 encoding="utf-8",
                 delete=False,
             ) as tf:
-                tf.write(js_code)
+                tf.write(wrapped_js)
                 tmp_path = Path(tf.name)
 
             cli_args = [
@@ -296,10 +311,6 @@ class EdaCliClient:
                 "--timeout",
                 str(timeout_ms),
             ]
-            if args is not None:
-                if not isinstance(args, dict):
-                    raise ValueError("invoke_js args must be a JSON object (dict)")
-                cli_args.extend(["--args", json.dumps(args, ensure_ascii=False)])
 
             proc_timeout = max(30, int(timeout_ms / 1000) + 30)
             res = self.run_cli(cli_args, timeout_sec=proc_timeout)

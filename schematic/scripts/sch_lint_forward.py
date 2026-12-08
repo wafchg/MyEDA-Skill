@@ -22,13 +22,27 @@ ERROR（硬阻断，只要 >0 即禁止写盘）：
   - WIRE_HITS_BLOCK_BORDER   导线压住或穿过功能方框边线
   - CIRCUIT_OVERLAPS_BLOCK_TEXT 器件、导线、网符/网标侵入方框右下角标题文字或红字注释包围盒
   - DUPLICATE_BLOCK_OR_TEXT  写前拦截同坐标/重叠的重复方框或重复文本
+  - NETLABEL_OVERLAPS_COMPONENT 网络标签文字碰撞盒侵入器件本体或引脚编号区（fullBBox）
+  - NETLABEL_OVERLAPS_WIRE   网络标签文字碰撞盒压到非宿主导线（如竖线或上方平行线）
+  - NETLABEL_OVERLAPS_TEXT   两个网络标签文字碰撞盒互相重叠
+  - WIRE_OVERLAPS_COMPONENT_TEXT 导线穿过器件位号（Designator）或型号/值文字碰撞区
+  - NETFLAG_OVERLAPS_TEXT_OR_CIRCUIT 电源/地符号图形或其文字碰撞盒与网标、器件、导线或其它电源/地符号重叠
+  - UNCONNECTED_PIN_WITHOUT_NC 器件存在未连接引脚且未在 noConnect 中显式标记绿叉（×）
+  - NETFLAG_ORIENTATION_INVALID 电源符号倒立朝下（rotation=180）或地符号未朝下（rotation!=0）
+  - POWER_RAIL_SHORT         同一物理连通导线岛连接了多个不同电源/地网络（如 VCC 短 GND 或 5V 短 3.3V）
+  - WIRE_CROSSES_COMPONENT_BODY 导线直接穿过器件本体内部（bodyBBox）
+  - OFF_GRID_COORDINATE      坐标未对齐标准 5 单位（50mil）栅格
+  - SINGLE_ENDED_NET         非电源单端网络未在 externalNets 中声明（高概率拼写错误/悬空断路）
 
 WARNING（提示；传 --strict 时升级为阻断）：
-  - SINGLE_ENDED_NET         命名网络（网标/网符）全图仅出现一次，疑似悬空或拼写错误
   - TIGHT_COMPONENT_CLEARANCE 器件本体间距小于最小安全裕量
   - TITLE_BLOCK_PROXIMITY    未分块时器件落入默认 A4 图框标题栏区域附近
   - FRAGMENTED_GROUND_FLAGS  同一局部模块内存在多个邻近的分散地符号，建议共用地线汇流减少地符号数量
   - BLOCK_SPACE_UNDERUTILIZED 定义了功能方框但总铺框面积占扣除标题栏可用面积比例偏低
+  - BLOCK_GUTTER_TOO_WIDE    相邻功能方框之间的间隙过大（建议 6~12 单位，更紧凑规整）
+  - FANOUT_STUB_TOO_LONG     单引脚扇出短线过长（>120 单位），建议保持紧凑短线 + 普通 NetLabel 扇出
+  - FOUR_WAY_JUNCTION        4 条及以上导线汇于同一十字红点，建议错开为两个 T 型节点
+  - MISSING_FOOTPRINT        器件缺少绑定的 PCB 封装信息
 """
 
 from __future__ import annotations
@@ -118,6 +132,33 @@ def _segment_intersects_bbox(
         and smax_y >= box["minY"] - EPS
         and smin_y <= box["maxY"] + EPS
     )
+
+
+def _is_on_grid(val: float, grid_step: float = 5.0) -> bool:
+    rem = abs(val % grid_step)
+    return rem < 1e-4 or abs(rem - grid_step) < 1e-4
+
+
+def _segment_crosses_body_interior(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    box: Dict[str, float],
+    inset: float = 1.5,
+) -> bool:
+    """True if an orthogonal segment cuts strictly through the interior of a component bodyBBox."""
+    ix1, ix2 = box["minX"] + inset, box["maxX"] - inset
+    iy1, iy2 = box["minY"] + inset, box["maxY"] - inset
+    if ix1 >= ix2 or iy1 >= iy2:
+        return False
+    smin_x, smax_x = min(x1, x2), max(x1, x2)
+    smin_y, smax_y = min(y1, y2), max(y1, y2)
+    if abs(y1 - y2) < EPS:  # Horizontal segment
+        return iy1 < y1 < iy2 and smax_x > ix1 and smin_x < ix2
+    if abs(x1 - x2) < EPS:  # Vertical segment
+        return ix1 < x1 < ix2 and smax_y > iy1 and smin_y < iy2
+    return False
 
 
 def _segment_hits_box_border(
@@ -290,6 +331,22 @@ def lint_schematic_spec(
 
         x = float(comp["x"])
         y = float(comp["y"])
+        if not (_is_on_grid(x) and _is_on_grid(y)):
+            errors.append({
+                "code": "OFF_GRID_COORDINATE",
+                "message": f"Component '{ref}' ({des}) anchor ({x},{y}) is off the 5-unit grid.",
+                "ref": ref,
+            })
+        if (
+            "footprintUuid" in t_entry["device"]
+            and not t_entry["device"].get("footprintUuid")
+            and not t_entry["device"].get("supplierId")
+        ):
+            warnings.append({
+                "code": "MISSING_FOOTPRINT",
+                "message": f"Component '{ref}' ({des}, {pkey}) has no bound PCB footprint.",
+                "ref": ref,
+            })
         rot = float(comp.get("rotation", 0))
         mir = bool(comp.get("mirror", False))
         geom = t_entry.get("geometry") or {}
@@ -299,6 +356,62 @@ def lint_schematic_spec(
             body_bbox = _transform_bbox(geom["bodyBBox"], x, y, rot, mir)
         elif geom.get("fullBBox"):
             body_bbox = _transform_bbox(geom["fullBBox"], x, y, rot, mir)
+
+        full_bbox = None
+        if geom.get("fullBBox"):
+            full_bbox = _transform_bbox(geom["fullBBox"], x, y, rot, mir)
+        else:
+            full_bbox = body_bbox
+
+        # Derive conservative collision boxes for component Designator & Name/Value text
+        comp_text_boxes: List[Dict[str, Any]] = []
+        if body_bbox:
+            des_str = des or ref
+            des_w = max(16.0, len(des_str) * 6.5)
+            val_str = str(comp.get("value") or t_entry["device"].get("name") or "")
+            # 2-pin passives display short values (e.g. "5.1kΩ"/"10uF"); ICs/switches display device name
+            if len(geom.get("pins") or []) <= 2:
+                val_w = 24.0
+            else:
+                val_chars = min(len(val_str), 16)
+                val_w = max(24.0, val_chars * 5.8)
+
+            rot_norm = int(round(rot)) % 360
+            if rot_norm in (90, 270) and (body_bbox["maxX"] - body_bbox["minX"]) <= 22.0:
+                # Vertical passive (e.g. rotated capacitor/resistor): text sits on the right side
+                comp_text_boxes.append({
+                    "kind": "designator_value_right",
+                    "label": f"{des_str}",
+                    "bbox": {
+                        "minX": round(body_bbox["maxX"] + 2.0, 2),
+                        "maxX": round(body_bbox["maxX"] + 2.0 + max(des_w, 22.0), 2),
+                        "minY": round(body_bbox["minY"] - 2.0, 2),
+                        "maxY": round(body_bbox["maxY"] + 2.0, 2),
+                    },
+                })
+            else:
+                # Standard horizontal IC / switch / passive: Designator above top edge, Value/Name below bottom edge
+                comp_text_boxes.append({
+                    "kind": "designator",
+                    "label": des_str,
+                    "bbox": {
+                        "minX": round(body_bbox["minX"], 2),
+                        "maxX": round(body_bbox["minX"] + des_w, 2),
+                        "minY": round(body_bbox["maxY"] + 1.5, 2),
+                        "maxY": round(body_bbox["maxY"] + 12.5, 2),
+                    },
+                })
+                bottom_ref_y = min(body_bbox["minY"], full_bbox["minY"]) if full_bbox else body_bbox["minY"]
+                comp_text_boxes.append({
+                    "kind": "value_or_name",
+                    "label": val_str[:16],
+                    "bbox": {
+                        "minX": round(body_bbox["minX"], 2),
+                        "maxX": round(body_bbox["minX"] + val_w, 2),
+                        "minY": round(bottom_ref_y - 12.5, 2),
+                        "maxY": round(bottom_ref_y - 1.5, 2),
+                    },
+                })
 
         world_pins: List[Dict[str, Any]] = []
         for pin in geom.get("pins") or []:
@@ -322,6 +435,8 @@ def lint_schematic_spec(
             "rotation": rot,
             "mirror": mir,
             "bodyBBox": body_bbox,
+            "fullBBox": full_bbox,
+            "textBoxes": comp_text_boxes,
             "pins": world_pins,
         }
 
@@ -486,13 +601,43 @@ def lint_schematic_spec(
         elif "x" in nf and "y" in nf:
             pt = (round(float(nf["x"]), 4), round(float(nf["y"]), 4))
         net = str(nf.get("net") or "").strip()
+        f_type = str(nf.get("type") or "")
+        f_rot = int(round(float(nf.get("rotation", 0)))) % 360
         if pt is not None:
+            if not (_is_on_grid(pt[0]) and _is_on_grid(pt[1])):
+                errors.append({
+                    "code": "OFF_GRID_COORDINATE",
+                    "message": f"NetFlag '{net}' at ({pt[0]},{pt[1]}) is off the 5-unit grid.",
+                })
+            if f_type.lower() == "power" and f_rot == 180:
+                errors.append({
+                    "code": "NETFLAG_ORIENTATION_INVALID",
+                    "message": f"Power netFlag '{net}' at ({pt[0]},{pt[1]}) has rotation=180 (pointing downward); Power flags must point upward or outward.",
+                })
+            if f_type.lower() in {"ground", "analogground", "protectground"} and f_rot != 0:
+                errors.append({
+                    "code": "NETFLAG_ORIENTATION_INVALID",
+                    "message": f"Ground netFlag '{net}' at ({pt[0]},{pt[1]}) has rotation={f_rot}; Ground flags must point downward (rotation=0).",
+                })
+            # Compute real symbol + text collision box for Power/Ground netFlag
+            half_w = max(12.0, len(net) * 3.5)
+            if f_type.lower() == "power":
+                if f_rot == 90:
+                    fl_bbox = {"minX": round(pt[0] - 20.0, 2), "maxX": round(pt[0] - 2.0, 2), "minY": round(pt[1] - half_w, 2), "maxY": round(pt[1] + half_w, 2)}
+                elif f_rot == 270:
+                    fl_bbox = {"minX": round(pt[0] + 2.0, 2), "maxX": round(pt[0] + 20.0, 2), "minY": round(pt[1] - half_w, 2), "maxY": round(pt[1] + half_w, 2)}
+                else:  # rot=0: T-bar + text above (x, y)
+                    fl_bbox = {"minX": round(pt[0] - half_w, 2), "maxX": round(pt[0] + half_w, 2), "minY": round(pt[1] + 2.0, 2), "maxY": round(pt[1] + 22.0, 2)}
+            else:  # Ground symbol + text below (x, y)
+                fl_bbox = {"minX": round(pt[0] - 14.0, 2), "maxX": round(pt[0] + 14.0, 2), "minY": round(pt[1] - 24.0, 2), "maxY": round(pt[1] - 2.0, 2)}
             resolved_flags.append({
                 "index": f_idx,
-                "type": str(nf.get("type") or ""),
+                "type": f_type,
                 "net": net,
                 "x": pt[0],
                 "y": pt[1],
+                "rotation": f_rot,
+                "bbox": fl_bbox,
             })
 
     for l_idx, nl in enumerate(spec.get("netLabels") or []):
@@ -503,11 +648,48 @@ def lint_schematic_spec(
             pt = (round(float(nl["x"]), 4), round(float(nl["y"]), 4))
         net = str(nl.get("net") or "").strip()
         if pt is not None:
+            l_rot = int(round(float(nl.get("rotation", 0)))) % 360
+            l_mir = bool(nl.get("mirror", False))
+            # EasyEDA netLabel sits right ABOVE the horizontal host wire (y + 1.5 .. y + 11.5)
+            # and grows rightward for rot=0 (leftward if mirrored or rot=180)
+            est_w = max(14.0, len(net) * 6.5)
+            est_h = 7.0
+            if l_rot == 180 or l_mir:
+                lb_bbox = {
+                    "minX": round(pt[0] - est_w, 2),
+                    "maxX": round(pt[0], 2),
+                    "minY": round(pt[1] + 1.5, 2),
+                    "maxY": round(pt[1] + 1.5 + est_h, 2),
+                }
+            elif l_rot == 90:
+                lb_bbox = {
+                    "minX": round(pt[0] - 1.5 - est_h, 2),
+                    "maxX": round(pt[0] - 1.5, 2),
+                    "minY": round(pt[1], 2),
+                    "maxY": round(pt[1] + est_w, 2),
+                }
+            elif l_rot == 270:
+                lb_bbox = {
+                    "minX": round(pt[0] + 1.5, 2),
+                    "maxX": round(pt[0] + 1.5 + est_h, 2),
+                    "minY": round(pt[1] - est_w, 2),
+                    "maxY": round(pt[1], 2),
+                }
+            else:
+                lb_bbox = {
+                    "minX": round(pt[0], 2),
+                    "maxX": round(pt[0] + est_w, 2),
+                    "minY": round(pt[1] + 1.5, 2),
+                    "maxY": round(pt[1] + 1.5 + est_h, 2),
+                }
             resolved_labels.append({
                 "index": l_idx,
                 "net": net,
                 "x": pt[0],
                 "y": pt[1],
+                "rotation": l_rot,
+                "mirror": l_mir,
+                "bbox": lb_bbox,
             })
 
     # Union-Find over all wire segments + netFlags + netLabels by exact coordinate touch
@@ -633,19 +815,212 @@ def lint_schematic_spec(
                 "groundCount": len(gnd_flags),
             })
 
-    # Warn if a net label appears only once in netLabels+netFlags without another label/flag (heuristic)
+    # Warn/Error on single-ended named nets (unless declared in externalNets or standard power/ground rails)
+    external_nets = {str(n).strip() for n in (spec.get("externalNets") or []) if str(n).strip()}
+    power_gnd_rails = {"GND", "AGND", "PGND", "VCC", "VDD", "3V3", "5V", "VCC_3V3", "VCC_5V", "+3V3", "+5V", "3.3V", "VBUS"}
     label_flag_counts: Dict[str, int] = {}
     for item in (spec.get("netFlags") or []) + (spec.get("netLabels") or []):
         n = str(item.get("net") or "").strip()
         if n:
             label_flag_counts[n] = label_flag_counts.get(n, 0) + 1
     for n, cnt in label_flag_counts.items():
-        if cnt == 1 and n.upper() not in {"GND", "AGND", "PGND", "VCC", "VDD", "3V3", "5V", "VCC_3V3", "VCC_5V"}:
-            warnings.append({
+        if cnt == 1 and n.upper() not in power_gnd_rails and n not in external_nets:
+            errors.append({
                 "code": "SINGLE_ENDED_NET",
-                "message": f"Net label/flag '{n}' appears only once; verify it is not a typo or dangling net.",
+                "message": f"Net label/flag '{n}' appears only once and is not declared in spec.externalNets (high risk of typo or open net).",
                 "net": n,
             })
+
+    # Power-rail short detection on each physical connected wire island
+    for r_id, isl in islands.items():
+        rail_names = {f["net"] for f in isl["flags"] if f.get("net")}
+        if len(rail_names) > 1:
+            errors.append({
+                "code": "POWER_RAIL_SHORT",
+                "message": f"Physical wire island shorts multiple power/ground rails together: {sorted(rail_names)}!",
+                "rails": sorted(rail_names),
+            })
+
+    # Fanout stub length check (keep single-pin NetLabel fanout stubs crisp & compact, <= 120 units)
+    island_segs: Dict[int, List[Dict[str, Any]]] = {}
+    for s_i, seg in enumerate(all_segments):
+        island_segs.setdefault(uf_find(seg_offset + s_i), []).append(seg)
+    for r_id, isl in islands.items():
+        segs_in_isl = island_segs.get(r_id, [])
+        if len(segs_in_isl) == 1 and len(isl["labels"]) == 1 and len(isl["flags"]) == 0:
+            x1, y1, x2, y2 = segs_in_isl[0]["coords"]
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            if seg_len > 120.0:
+                warnings.append({
+                    "code": "FANOUT_STUB_TOO_LONG",
+                    "message": f"Single-pin NetLabel fanout stub '{isl['labels'][0]['net']}' is {seg_len:.0f} units long (>120). Keep fanout stubs compact (40~90 units).",
+                    "net": isl["labels"][0]["net"],
+                    "length": round(seg_len, 1),
+                })
+
+    # 4-way cross junction check & wire-crosses-component-body check & off-grid wire check
+    endpoint_degree: Dict[Tuple[float, float], int] = {}
+    for seg in all_segments:
+        x1, y1, x2, y2 = seg["coords"]
+        p1 = (round(x1, 2), round(y1, 2))
+        p2 = (round(x2, 2), round(y2, 2))
+        endpoint_degree[p1] = endpoint_degree.get(p1, 0) + 1
+        endpoint_degree[p2] = endpoint_degree.get(p2, 0) + 1
+        if not (_is_on_grid(x1) and _is_on_grid(y1) and _is_on_grid(x2) and _is_on_grid(y2)):
+            errors.append({
+                "code": "OFF_GRID_COORDINATE",
+                "message": f"wire[{seg['wireIndex']}] ({x1},{y1})->({x2},{y2}) has off-grid vertex (must align to 5-unit grid).",
+                "wireIndex": seg["wireIndex"],
+            })
+        for comp in comp_list:
+            if comp["bodyBBox"] and _segment_crosses_body_interior(x1, y1, x2, y2, comp["bodyBBox"]):
+                errors.append({
+                    "code": "WIRE_CROSSES_COMPONENT_BODY",
+                    "message": f"wire[{seg['wireIndex']}] ({x1},{y1})->({x2},{y2}) cuts through component '{comp['ref']}' ({comp['designator']}) bodyBBox {comp['bodyBBox']}.",
+                    "wireIndex": seg["wireIndex"],
+                    "ref": comp["ref"],
+                })
+    for pt, deg in endpoint_degree.items():
+        if deg >= 4:
+            warnings.append({
+                "code": "FOUR_WAY_JUNCTION",
+                "message": f"{deg} wire segments meet at 4-way cross point {pt}; consider staggering into two T-junctions.",
+                "point": list(pt),
+                "degree": deg,
+            })
+
+    # Unconnected pin check: every pin must be wired OR touched by netFlag/netLabel OR listed in spec.noConnect
+    nc_set: set[Tuple[str, str]] = set()
+    des_to_ref_map = {c["designator"]: c["ref"] for c in comp_list if c["designator"]}
+    for nc in spec.get("noConnect") or []:
+        if isinstance(nc, str) and "." in nc:
+            head, pstr = nc.split(".", 1)
+            r = head if head in resolved_comps else des_to_ref_map.get(head, head)
+            nc_set.add((r, pstr.strip()))
+        elif isinstance(nc, dict) and nc.get("ref") and nc.get("pin"):
+            nc_set.add((str(nc["ref"]), str(nc["pin"]).strip()))
+
+    for comp in comp_list:
+        for pin in comp["pins"]:
+            px, py = pin["x"], pin["y"]
+            pnum = pin["pinNumber"]
+            pname = pin["pinName"]
+            if (comp["ref"], pnum) in nc_set or (comp["ref"], pname) in nc_set:
+                continue
+            touched = any(
+                _point_on_ortho_segment(px, py, *seg["coords"])[0]
+                for seg in all_segments
+            ) or any(
+                abs(px - fl["x"]) < EPS and abs(py - fl["y"]) < EPS
+                for fl in resolved_flags
+            ) or any(
+                abs(px - lb["x"]) < EPS and abs(py - lb["y"]) < EPS
+                for lb in resolved_labels
+            )
+            if not touched:
+                errors.append({
+                    "code": "UNCONNECTED_PIN_WITHOUT_NC",
+                    "message": f"Pin {comp['designator'] or comp['ref']}.{pnum} ({pname}) is unconnected and not declared in spec.noConnect (add green X No-Connect or wire it).",
+                    "ref": comp["ref"],
+                    "pin": pnum,
+                })
+
+    # 4B. Text collision volume checks (netLabels vs components/wires/other netLabels, wires vs component texts)
+    for lb in resolved_labels:
+        lbox = lb["bbox"]
+        # NetLabel vs component fullBBox (includes pin number region!)
+        for comp in comp_list:
+            fbox = comp.get("fullBBox") or comp.get("bodyBBox")
+            if fbox and _bbox_overlap(lbox, fbox):
+                errors.append({
+                    "code": "NETLABEL_OVERLAPS_COMPONENT",
+                    "message": f"NetLabel '{lb['net']}' at ({lb['x']},{lb['y']}) text box {lbox} overlaps component '{comp['ref']}' ({comp['designator']}) fullBBox {fbox}. Place netLabel further away from component body/pins.",
+                    "labelIndex": lb["index"],
+                    "ref": comp["ref"],
+                })
+        # NetLabel vs non-host wires (lbox.minY = y + 1.5 naturally clears the horizontal host wire directly beneath it!)
+        for seg in all_segments:
+            x1, y1, x2, y2 = seg["coords"]
+            if _segment_intersects_bbox(x1, y1, x2, y2, lbox):
+                errors.append({
+                    "code": "NETLABEL_OVERLAPS_WIRE",
+                    "message": f"NetLabel '{lb['net']}' at ({lb['x']},{lb['y']}) text box {lbox} overlaps wire[{seg['wireIndex']}] ({x1},{y1})->({x2},{y2}).",
+                    "labelIndex": lb["index"],
+                    "wireIndex": seg["wireIndex"],
+                })
+
+    # NetLabel vs NetLabel overlap
+    for i in range(len(resolved_labels)):
+        for j in range(i + 1, len(resolved_labels)):
+            la, lb = resolved_labels[i], resolved_labels[j]
+            if _bbox_overlap(la["bbox"], lb["bbox"]):
+                errors.append({
+                    "code": "NETLABEL_OVERLAPS_TEXT",
+                    "message": f"NetLabels '{la['net']}' ({la['x']},{la['y']}) and '{lb['net']}' ({lb['x']},{lb['y']}) overlap!",
+                    "labelIndices": [la["index"], lb["index"]],
+                })
+
+    # NetFlag symbol+text collision volume vs NetLabels, other NetFlags, components, and wires
+    for i, fl in enumerate(resolved_flags):
+        fbox = fl["bbox"]
+        for lb in resolved_labels:
+            if _bbox_overlap(fbox, lb["bbox"]):
+                errors.append({
+                    "code": "NETFLAG_OVERLAPS_TEXT_OR_CIRCUIT",
+                    "message": f"NetFlag '{fl['net']}' at ({fl['x']},{fl['y']}) box {fbox} overlaps NetLabel '{lb['net']}' at ({lb['x']},{lb['y']}) box {lb['bbox']}.",
+                    "flagIndex": fl["index"],
+                    "labelIndex": lb["index"],
+                })
+        for j in range(i + 1, len(resolved_flags)):
+            fl2 = resolved_flags[j]
+            if _bbox_overlap(fbox, fl2["bbox"]):
+                errors.append({
+                    "code": "NETFLAG_OVERLAPS_TEXT_OR_CIRCUIT",
+                    "message": f"NetFlag '{fl['net']}' ({fl['x']},{fl['y']}) overlaps NetFlag '{fl2['net']}' ({fl2['x']},{fl2['y']}).",
+                    "flagIndices": [fl["index"], fl2["index"]],
+                })
+        for comp in comp_list:
+            cbox = comp.get("fullBBox") or comp.get("bodyBBox")
+            if cbox and _bbox_overlap(fbox, cbox):
+                errors.append({
+                    "code": "NETFLAG_OVERLAPS_TEXT_OR_CIRCUIT",
+                    "message": f"NetFlag '{fl['net']}' ({fl['x']},{fl['y']}) box {fbox} overlaps component '{comp['ref']}' ({comp['designator']}) fullBBox {cbox}.",
+                    "flagIndex": fl["index"],
+                    "ref": comp["ref"],
+                })
+        for seg in all_segments:
+            x1, y1, x2, y2 = seg["coords"]
+            if _segment_intersects_bbox(x1, y1, x2, y2, fbox):
+                errors.append({
+                    "code": "NETFLAG_OVERLAPS_TEXT_OR_CIRCUIT",
+                    "message": f"NetFlag '{fl['net']}' ({fl['x']},{fl['y']}) box {fbox} overlaps wire[{seg['wireIndex']}] ({x1},{y1})->({x2},{y2}).",
+                    "flagIndex": fl["index"],
+                    "wireIndex": seg["wireIndex"],
+                })
+
+    # Wire vs Component Designator / Name text collision boxes
+    for seg in all_segments:
+        x1, y1, x2, y2 = seg["coords"]
+        for comp in comp_list:
+            for tbox_entry in comp.get("textBoxes") or []:
+                tbox = tbox_entry["bbox"]
+                if _segment_intersects_bbox(x1, y1, x2, y2, tbox):
+                    # Allow a straight wire directly leaving a pin on the same side if it starts at that pin
+                    is_own_pin_lead = any(
+                        (abs(p["x"] - x1) < EPS and abs(p["y"] - y1) < EPS)
+                        or (abs(p["x"] - x2) < EPS and abs(p["y"] - y2) < EPS)
+                        for p in comp["pins"]
+                    )
+                    # Even if connected to a pin, a wire crossing horizontally across the top/bottom text band is forbidden!
+                    is_horiz = abs(y1 - y2) < EPS
+                    if (not is_own_pin_lead) or (is_horiz and tbox_entry["kind"] in ("designator", "value_or_name")):
+                        errors.append({
+                            "code": "WIRE_OVERLAPS_COMPONENT_TEXT",
+                            "message": f"wire[{seg['wireIndex']}] ({x1},{y1})->({x2},{y2}) overlaps component '{comp['ref']}' ({comp['designator']}) {tbox_entry['kind']} text '{tbox_entry['label']}' box {tbox}.",
+                            "wireIndex": seg["wireIndex"],
+                            "ref": comp["ref"],
+                            "textKind": tbox_entry["kind"],
+                        })
 
     # 5. Validate functional block frames, bottom-right titles, red notes, and anti-duplicate rules
     blocks_raw = spec.get("blocks") or []
@@ -744,6 +1119,28 @@ def lint_schematic_spec(
                     "message": f"Blocks '{ba['id']}' ({ba['title']}) and '{bb['id']}' ({bb['title']}) overlap!",
                     "blocks": [ba["id"], bb["id"]],
                 })
+            else:
+                # Check if two adjacent blocks sharing horizontal or vertical span have too wide a gutter (> 14 units)
+                y_overlap = min(ba["bbox"]["maxY"], bb["bbox"]["maxY"]) - max(ba["bbox"]["minY"], bb["bbox"]["minY"]) > 20.0
+                x_overlap = min(ba["bbox"]["maxX"], bb["bbox"]["maxX"]) - max(ba["bbox"]["minX"], bb["bbox"]["minX"]) > 20.0
+                if y_overlap:
+                    xgap = max(ba["bbox"]["minX"] - bb["bbox"]["maxX"], bb["bbox"]["minX"] - ba["bbox"]["maxX"])
+                    if 14.0 < xgap < 60.0:
+                        warnings.append({
+                            "code": "BLOCK_GUTTER_TOO_WIDE",
+                            "message": f"Horizontal gutter between blocks '{ba['id']}' and '{bb['id']}' is {xgap:.0f} (>14). Tighten to ~8-12 for a cleaner compact grid.",
+                            "blocks": [ba["id"], bb["id"]],
+                            "gutter": round(xgap, 1),
+                        })
+                if x_overlap:
+                    ygap = max(ba["bbox"]["minY"] - bb["bbox"]["maxY"], bb["bbox"]["minY"] - ba["bbox"]["maxY"])
+                    if 14.0 < ygap < 60.0:
+                        warnings.append({
+                            "code": "BLOCK_GUTTER_TOO_WIDE",
+                            "message": f"Vertical gutter between blocks '{ba['id']}' and '{bb['id']}' is {ygap:.0f} (>14). Tighten to ~8-12 for a cleaner compact grid.",
+                            "blocks": [ba["id"], bb["id"]],
+                            "gutter": round(ygap, 1),
+                        })
 
     # Duplicate / overlapping block texts check
     for i in range(len(all_block_texts)):

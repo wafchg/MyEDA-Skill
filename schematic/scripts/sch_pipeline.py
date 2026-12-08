@@ -164,6 +164,19 @@ def _build_ops_from_spec(spec: Dict[str, Any], truth_cache: Dict[str, Any]) -> L
                 op[opt_k] = nl[opt_k]
         ops.append(op)
 
+    # Explicit No-Connect pins (green X markers via SCH_SourcePin.setNoConnect)
+    des_to_ref = {
+        str(c.get("designator") or ""): str(c.get("ref") or c.get("designator"))
+        for c in (spec.get("components") or [])
+    }
+    for nc in spec.get("noConnect") or []:
+        if isinstance(nc, str) and "." in nc:
+            head, pin = nc.split(".", 1)
+            ref = head if head in world_pins_by_ref else des_to_ref.get(head, head)
+            ops.append({"op": "set_no_connect", "ref": ref, "pin": pin.strip(), "noConnect": True})
+        elif isinstance(nc, dict) and nc.get("ref") and nc.get("pin"):
+            ops.append({"op": "set_no_connect", "ref": str(nc["ref"]), "pin": str(nc["pin"]), "noConnect": True})
+
     return ops
 
 
@@ -382,11 +395,13 @@ def main() -> int:
     parser.add_argument("--lint-only", action="store_true", help="Run Pulse 1 (if needed) + L2 offline forward lint only")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as blocking errors")
     parser.add_argument("--headless", action="store_true", help="Run headless instead of visible window")
-    parser.add_argument("--keep-open", action="store_true", help="Keep visible window open after completion")
+    parser.add_argument("--keep-open", action="store_true", default=True, help="Keep visible window open after completion (default: True)")
+    parser.add_argument("--close-after", action="store_true", help="Close CLI-opened session window after completion (for batch/CI runs)")
     parser.add_argument("--allow-online", action="store_true", help="Bypass ONLINE mode safety guard")
     args = parser.parse_args()
 
     out_dir = Path(args.out).expanduser().resolve()
+    keep_open = False if (args.close_after or args.headless) else bool(args.keep_open)
     res = run_pipeline(
         spec_path=Path(args.spec).expanduser().resolve(),
         out_dir=out_dir,
@@ -397,7 +412,7 @@ def main() -> int:
         lint_only=args.lint_only,
         strict=args.strict,
         headless=args.headless,
-        keep_open=args.keep_open,
+        keep_open=keep_open,
         allow_online=args.allow_online,
     )
     (out_dir / "pipeline_report.json").write_text(
