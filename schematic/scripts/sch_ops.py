@@ -298,11 +298,26 @@ def apply_schematic_ops(
         }
 
       } else if (op === 'add_wire') {
-        const resolvedLine = [];
-        for (const pt of item.line) {
-          resolvedLine.push(await resolvePoint(pt));
+        let lineArg;
+        if (Array.isArray(item.branches)) {
+          // Multi-branch connected wire island -> Array<Array<number>> (all branches share ONE WIRE group!)
+          lineArg = [];
+          for (const branch of item.branches) {
+            const flat = [];
+            for (const pt of branch) {
+              const [px, py] = await resolvePoint(pt);
+              flat.push(px, py);
+            }
+            lineArg.push(flat);
+          }
+        } else {
+          const resolvedLine = [];
+          for (const pt of item.line) {
+            resolvedLine.push(await resolvePoint(pt));
+          }
+          lineArg = resolvedLine;
         }
-        const opts = { ...baseId, line: resolvedLine };
+        const opts = { ...baseId, line: lineArg };
         if (item.net !== undefined) opts.net = item.net;
         const res = await eda.sch_SourcePrimitiveWire.add(opts);
         if (!res || !res.ok) {
@@ -310,7 +325,7 @@ def apply_schematic_ops(
         }
         created.wires.push({
           value: res.value,
-          line: resolvedLine,
+          line: lineArg,
           net: item.net || null
         });
 

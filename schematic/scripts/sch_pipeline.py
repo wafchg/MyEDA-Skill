@@ -22,7 +22,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from eda_client import EdaCliClient, EdaCliError
 from sch_drc_audit import run_drc_and_netlist_audit
-from sch_lint_forward import lint_schematic_spec
+from sch_lint_forward import _point_on_ortho_segment, _transform_point, lint_schematic_spec
 from sch_ops import apply_schematic_ops, ensure_schematic_identity, get_runtime_env
 from sch_save_verify import (
     export_post_save_screenshot,
@@ -33,16 +33,36 @@ from sch_truth_pull import _part_cache_key, pull_truth_for_spec
 
 
 def _build_ops_from_spec(spec: Dict[str, Any], truth_cache: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Compile validated schematic_spec.json + truth_cache.json into L1 apply_schematic_ops list."""
+    """
+    Compile validated schematic_spec.json + truth_cache.json into L1 apply_schematic_ops list.
+    Automatically groups physically touching wires into connected islands (Union-Find) and
+    emits ONE multi-branch `add_wire` (`branches: Array<Array<number>>`) per island so all
+    touching branches share ONE WIRE group in JLCEDA Pro without needing redundant wire.net texts!
+    """
     truth_parts = truth_cache.get("parts") or {}
     ops: List[Dict[str, Any]] = []
+    world_pins_by_ref: Dict[str, List[Dict[str, Any]]] = {}
 
     for comp in spec.get("components") or []:
         pkey = _part_cache_key(comp)
-        dev = truth_parts[pkey]["device"]
+        t_entry = truth_parts[pkey]
+        dev = t_entry["device"]
+        ref = str(comp.get("ref") or comp.get("designator"))
+        x, y = float(comp["x"]), float(comp["y"])
+        rot = float(comp.get("rotation", 0))
+        mir = bool(comp.get("mirror", False))
+        world_pins_by_ref[ref] = [
+            {
+                "pinNumber": str(p.get("pinNumber", "")),
+                "pinName": str(p.get("pinName", "")),
+                "x": _transform_point(float(p["x"]), float(p["y"]), x, y, rot, mir)[0],
+                "y": _transform_point(float(p["x"]), float(p["y"]), x, y, rot, mir)[1],
+            }
+            for p in ((t_entry.get("geometry") or {}).get("pins") or [])
+        ]
         op: Dict[str, Any] = {
             "op": "add_component",
-            "ref": comp.get("ref") or comp.get("designator"),
+            "ref": ref,
             "libraryUuid": dev["libraryUuid"],
             "name": dev["name"],
             "x": comp["x"],
@@ -53,10 +73,66 @@ def _build_ops_from_spec(spec: Dict[str, Any], truth_cache: Dict[str, Any]) -> L
                 op[opt_k] = comp[opt_k]
         ops.append(op)
 
-    for wire in spec.get("wires") or []:
-        op = {"op": "add_wire", "line": wire["line"]}
-        if wire.get("net"):
-            op["net"] = wire["net"]
+    def _resolve_world_pt(pt: Any) -> List[float]:
+        if isinstance(pt, (list, tuple)) and len(pt) == 2:
+            return [float(pt[0]), float(pt[1])]
+        pr = pt["pinRef"]
+        ref = str(pr["ref"])
+        pin_q = str(pr["pin"])
+        match = next(p for p in world_pins_by_ref[ref] if p["pinNumber"] == pin_q or p["pinName"] == pin_q)
+        return [round(match["x"] + float(pt.get("dx", 0)), 4), round(match["y"] + float(pt.get("dy", 0)), 4)]
+
+    # Group physically touching wires via Union-Find so each connected island becomes ONE WIRE group
+    wires_raw = spec.get("wires") or []
+    wire_segs: List[List[tuple[float, float, float, float]]] = []
+    for w in wires_raw:
+        pts = [_resolve_world_pt(p) for p in w["line"]]
+        segs = [(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) for k in range(len(pts) - 1)]
+        wire_segs.append(segs)
+
+    parent = list(range(len(wires_raw)))
+
+    def uf_find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def uf_union(a: int, b: int) -> None:
+        ra, rb = uf_find(a), uf_find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(len(wires_raw)):
+        for j in range(i + 1, len(wires_raw)):
+            touched = False
+            for s1 in wire_segs[i]:
+                x1, y1, x2, y2 = s1
+                for s2 in wire_segs[j]:
+                    x3, y3, x4, y4 = s2
+                    if (
+                        _point_on_ortho_segment(x1, y1, x3, y3, x4, y4)[0]
+                        or _point_on_ortho_segment(x2, y2, x3, y3, x4, y4)[0]
+                        or _point_on_ortho_segment(x3, y3, x1, y1, x2, y2)[0]
+                        or _point_on_ortho_segment(x4, y4, x1, y1, x2, y2)[0]
+                    ):
+                        touched = True
+                        break
+                if touched:
+                    break
+            if touched:
+                uf_union(i, j)
+
+    islands: Dict[int, List[int]] = {}
+    for idx in range(len(wires_raw)):
+        islands.setdefault(uf_find(idx), []).append(idx)
+
+    for idxs in islands.values():
+        branches = [wires_raw[i]["line"] for i in idxs]
+        nets = [wires_raw[i]["net"] for i in idxs if wires_raw[i].get("net")]
+        op = {"op": "add_wire", "branches": branches}
+        if nets:
+            op["net"] = nets[0]
         ops.append(op)
 
     for nf in spec.get("netFlags") or []:
@@ -240,7 +316,7 @@ def run_pipeline(
             session_id=sid,
             identity=identity,
             expected_components=batch["created"]["components"],
-            expected_min_wires=len(spec.get("wires") or []),
+            expected_min_wires=batch["counts"]["wires"],
             expected_min_net_flags=len(spec.get("netFlags") or []),
         )
         report["stages"]["postSaveConsistency"] = {

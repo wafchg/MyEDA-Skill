@@ -26,6 +26,9 @@ description: >-
    - 每次 `SCH_Source*` 写入都必须校验返回对象的 `res.ok`，失败立即中止并抛错。
 4. **保存 → 落盘核验 → 后置验收与截图（严格单向顺序）**：
    - **禁止在保存完成之前执行截图或验收！**
+5. **网络文字零重复 & 同模块共用地线（L2 硬/软约束）**：
+   - `SCH_SourcePrimitiveWire.add` 传 `net` 会在每段导线上渲染可见网络名文字！因此：**只要同一物理连通导线团上已接电源/地符号（`netFlag`）或显式网标（`netLabel`），导线本身禁止再传 `net`**，避免多个重复网络名文字叠在一起（L2 硬拦截 `REDUNDANT_NET_TEXT_ON_WIRE` / `DUPLICATE_NET_LABEL_ON_SAME_ISLAND`）。
+   - 同一紧凑功能模块（如 LDO/DCDC 电源模块）内，优先拉一条干净的底部水平公共地线汇流到 **1 个** `GND` 符号，避免满屏零碎重复地符号（L2 告警 `FRAGMENTED_GROUND_FLAGS`）。
    - 必须按以下顺序执行（已固化在 `sch_save_verify.py:save_verify_and_screenshot`）：
      1. `SCH_SourceDocument.waitForPersistReady`（排空源数据写入队列）
      2. `openDocument(pageUuid)` + `waitForDocumentReady(tabId)` + `waitForAllDocsConsistent`

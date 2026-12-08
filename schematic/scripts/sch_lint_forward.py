@@ -13,11 +13,14 @@ ERROR（硬阻断，只要 >0 即禁止写盘）：
   - COMPONENT_BODY_OVERLAP   两器件本体包围盒（bodyBBox）重合碰撞
   - WIRE_COLLINEAR_OVERLAP   两条导线共线重叠（隐蔽短接/幽灵连线风险）
   - WIRE_HITS_FOREIGN_PIN    导线穿过或踩中非目标网络/非端点器件引脚热点
+  - REDUNDANT_NET_TEXT_ON_WIRE 同一物理连通导线团上，导线自带 net 与电源/地符号、网标或其它导线 net 重复（会导致嘉立创渲染多个重叠网络文字）
+  - DUPLICATE_NET_LABEL_ON_SAME_ISLAND 同一物理连通导线团上存在重复的同名网标或“电源/地符号 + 同名网标”双标
 
 WARNING（提示；传 --strict 时升级为阻断）：
   - SINGLE_ENDED_NET         命名网络（网标/网符）全图仅出现一次，疑似悬空或拼写错误
   - TIGHT_COMPONENT_CLEARANCE 器件本体间距小于最小安全裕量
   - TITLE_BLOCK_PROXIMITY    器件落入默认 A4 图框标题栏区域附近
+  - FRAGMENTED_GROUND_FLAGS  同一局部模块内存在多个邻近的分散地符号，建议共用地线汇流减少地符号数量
 """
 
 from __future__ import annotations
@@ -365,26 +368,163 @@ def lint_schematic_spec(
                         "pin": pin["pinNumber"],
                     })
 
-    # 4. Validate netFlags & netLabels + track single-ended named nets
+    # 4. Validate netFlags & netLabels + build physical connected islands (Union-Find)
+    resolved_flags: List[Dict[str, Any]] = []
+    resolved_labels: List[Dict[str, Any]] = []
+
     for f_idx, nf in enumerate(spec.get("netFlags") or []):
+        pt = None
         if "point" in nf:
-            resolve_pt(nf["point"], f"netFlags[{f_idx}]")
+            pt, _ = resolve_pt(nf["point"], f"netFlags[{f_idx}]")
+        elif "x" in nf and "y" in nf:
+            pt = (round(float(nf["x"]), 4), round(float(nf["y"]), 4))
         net = str(nf.get("net") or "").strip()
-        if net:
-            net_occurrences[net] = net_occurrences.get(net, 0) + 1
+        if pt is not None:
+            resolved_flags.append({
+                "index": f_idx,
+                "type": str(nf.get("type") or ""),
+                "net": net,
+                "x": pt[0],
+                "y": pt[1],
+            })
 
     for l_idx, nl in enumerate(spec.get("netLabels") or []):
+        pt = None
         if "point" in nl:
-            resolve_pt(nl["point"], f"netLabels[{l_idx}]")
+            pt, _ = resolve_pt(nl["point"], f"netLabels[{l_idx}]")
+        elif "x" in nl and "y" in nl:
+            pt = (round(float(nl["x"]), 4), round(float(nl["y"]), 4))
         net = str(nl.get("net") or "").strip()
-        if net:
-            net_occurrences[net] = net_occurrences.get(net, 0) + 1
+        if pt is not None:
+            resolved_labels.append({
+                "index": l_idx,
+                "net": net,
+                "x": pt[0],
+                "y": pt[1],
+            })
 
-    # Also count named wires toward net references if they connect pins
-    for w in spec.get("wires") or []:
-        net = str(w.get("net") or "").strip()
-        if net:
-            net_occurrences[net] = net_occurrences.get(net, 0) + 1
+    # Union-Find over all wire segments + netFlags + netLabels by exact coordinate touch
+    # (Two orthogonal segments touch if an endpoint of one lies on the other.)
+    node_count = len(all_segments) + len(resolved_flags) + len(resolved_labels)
+    parent = list(range(node_count))
+
+    def uf_find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def uf_union(a: int, b: int) -> None:
+        ra, rb = uf_find(a), uf_find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    seg_offset = 0
+    flag_offset = len(all_segments)
+    label_offset = flag_offset + len(resolved_flags)
+
+    for i in range(len(all_segments)):
+        x1, y1, x2, y2 = all_segments[i]["coords"]
+        for j in range(i + 1, len(all_segments)):
+            x3, y3, x4, y4 = all_segments[j]["coords"]
+            if (
+                _point_on_ortho_segment(x1, y1, x3, y3, x4, y4)[0]
+                or _point_on_ortho_segment(x2, y2, x3, y3, x4, y4)[0]
+                or _point_on_ortho_segment(x3, y3, x1, y1, x2, y2)[0]
+                or _point_on_ortho_segment(x4, y4, x1, y1, x2, y2)[0]
+            ):
+                uf_union(seg_offset + i, seg_offset + j)
+
+    for f_i, fl in enumerate(resolved_flags):
+        for s_i, seg in enumerate(all_segments):
+            if _point_on_ortho_segment(fl["x"], fl["y"], *seg["coords"])[0]:
+                uf_union(flag_offset + f_i, seg_offset + s_i)
+
+    for l_i, lb in enumerate(resolved_labels):
+        for s_i, seg in enumerate(all_segments):
+            if _point_on_ortho_segment(lb["x"], lb["y"], *seg["coords"])[0]:
+                uf_union(label_offset + l_i, seg_offset + s_i)
+        for f_i, fl in enumerate(resolved_flags):
+            if abs(lb["x"] - fl["x"]) < EPS and abs(lb["y"] - fl["y"]) < EPS:
+                uf_union(label_offset + l_i, flag_offset + f_i)
+
+    # Group visible text producers per physical connected island
+    islands: Dict[int, Dict[str, List[Any]]] = {}
+    for s_i, seg in enumerate(all_segments):
+        r = uf_find(seg_offset + s_i)
+        isl = islands.setdefault(r, {"wireNets": [], "flags": [], "labels": []})
+        if seg.get("net"):
+            isl["wireNets"].append({"wireIndex": seg["wireIndex"], "net": str(seg["net"]).strip()})
+    for f_i, fl in enumerate(resolved_flags):
+        r = uf_find(flag_offset + f_i)
+        isl = islands.setdefault(r, {"wireNets": [], "flags": [], "labels": []})
+        isl["flags"].append(fl)
+    for l_i, lb in enumerate(resolved_labels):
+        r = uf_find(label_offset + l_i)
+        isl = islands.setdefault(r, {"wireNets": [], "flags": [], "labels": []})
+        isl["labels"].append(lb)
+
+    for r_id, isl in islands.items():
+        # Deduplicate wireNets by wireIndex (a multi-segment wire produces 1 wire net text in EasyEDA)
+        unique_wire_nets = []
+        seen_widx = set()
+        for wn in isl["wireNets"]:
+            if wn["wireIndex"] not in seen_widx:
+                seen_widx.add(wn["wireIndex"])
+                unique_wire_nets.append(wn)
+
+        has_flag = len(isl["flags"]) > 0
+        has_label = len(isl["labels"]) > 0
+
+        # Rule A: If island already has a netFlag or netLabel, NO wire in this island may carry `net`
+        # (because SCH_SourcePrimitiveWire.add renders visible text for every wire.net!)
+        if unique_wire_nets and (has_flag or has_label or len(unique_wire_nets) > 1):
+            errors.append({
+                "code": "REDUNDANT_NET_TEXT_ON_WIRE",
+                "message": (
+                    f"Connected wire island has redundant visible wire.net text(s) "
+                    f"({[w['net'] for w in unique_wire_nets]}) alongside "
+                    f"{len(isl['flags'])} netFlag(s) and {len(isl['labels'])} netLabel(s). "
+                    f"Omit `net` on wires and let a single netFlag or netLabel name the island."
+                ),
+                "wireIndices": [w["wireIndex"] for w in unique_wire_nets],
+            })
+
+        # Rule B: On a single connected island, never place >1 netLabel or a netLabel duplicating a netFlag
+        if len(isl["labels"]) > 1:
+            errors.append({
+                "code": "DUPLICATE_NET_LABEL_ON_SAME_ISLAND",
+                "message": f"Connected island has {len(isl['labels'])} netLabels ({[l['net'] for l in isl['labels']]}); keep at most 1 per physical wire island.",
+                "labelIndices": [l["index"] for l in isl["labels"]],
+            })
+        elif has_flag and has_label:
+            flag_nets = {f["net"] for f in isl["flags"]}
+            dup_labels = [l for l in isl["labels"] if l["net"] in flag_nets]
+            if dup_labels:
+                errors.append({
+                    "code": "DUPLICATE_NET_LABEL_ON_SAME_ISLAND",
+                    "message": f"Connected island already has netFlag ({sorted(flag_nets)}); do not also place duplicate netLabel ({[l['net'] for l in dup_labels]}).",
+                    "labelIndices": [l["index"] for l in dup_labels],
+                })
+
+    # Rule C (Warning): Detect multiple fragmented Ground flags within a local module (distance < 300)
+    gnd_flags = [
+        f for f in resolved_flags
+        if f["type"].lower() in {"ground", "analogground", "protectground"} or f["net"].upper() in {"GND", "AGND", "PGND"}
+    ]
+    if len(gnd_flags) >= 3:
+        xs = [f["x"] for f in gnd_flags]
+        ys = [f["y"] for f in gnd_flags]
+        span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        if span <= 600.0:
+            warnings.append({
+                "code": "FRAGMENTED_GROUND_FLAGS",
+                "message": (
+                    f"Detected {len(gnd_flags)} separate Ground flags within a compact module span ({span:.0f}). "
+                    f"Consider routing a shared horizontal GND bus to 1-2 Ground symbols for a cleaner schematic."
+                ),
+                "groundCount": len(gnd_flags),
+            })
 
     # Warn if a net label appears only once in netLabels+netFlags without another label/flag (heuristic)
     label_flag_counts: Dict[str, int] = {}
@@ -394,7 +534,6 @@ def lint_schematic_spec(
             label_flag_counts[n] = label_flag_counts.get(n, 0) + 1
     for n, cnt in label_flag_counts.items():
         if cnt == 1 and n.upper() not in {"GND", "AGND", "PGND", "VCC", "VDD", "3V3", "5V", "VCC_3V3", "VCC_5V"}:
-            # Single non-power net label is only a warning if it's not connecting two pins directly on a wire
             warnings.append({
                 "code": "SINGLE_ENDED_NET",
                 "message": f"Net label/flag '{n}' appears only once; verify it is not a typo or dangling net.",
