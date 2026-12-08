@@ -391,13 +391,13 @@ def export_post_save_screenshot(
       };
     }
 
-    // 兜底路径：SCH_Document.renderRegion
+    // 兜底路径：SCH_Document.renderRegion（ISCH_SourceRegion 字段为 minX/minY/maxX/maxY）
     method = 'SCH_Document.renderRegion';
     const rRes = await eda.sch_Document.renderRegion({
       projectId: identity.projectId,
       schematicName: identity.schematicName,
       pageName: identity.pageName,
-      region: { left: -2000, top: 2000, right: 2000, bottom: -2000 },
+      region: { minX: 0, minY: 0, maxX: 1170, maxY: 830 },
       width,
       format: 'png'
     });

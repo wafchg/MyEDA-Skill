@@ -39,7 +39,10 @@ description: >-
    - **单片机/排针引脚扇出规范**：一律采用**紧凑短线（40~90 单位，严禁拉得过长 >120）+ 普通蓝色 `NetLabel`（贴于短线上方）**，禁止随意使用双向/单向端口符号（`NetPort`）。
    - **电源朝上、地朝下 & 严禁异网电源短路**：`Power` 符号禁止倒立（`rotation!=180`），`Ground` 符号一律朝下（`rotation==0`）；严禁不同电源轨或电源与地同岛短接（`POWER_RAIL_SHORT`）。
    - **单端网络防拼写错误**：除电源/地及 `spec.externalNets` 显式声明的外引信号外，单端网络直接硬阻断（`SINGLE_ENDED_NET`）。
-   - **栅格对齐 & 禁止导线穿器件体**：所有坐标对齐 5 单位（50mil）栅格（`OFF_GRID_COORDINATE`），严禁导线穿过任何器件本体内部（`WIRE_CROSSES_COMPONENT_BODY`）。
+   - **栅格对齐 & 禁止导线穿器件体**：所有坐标对齐 5 单位（50mil）栅格（`OFF_GRID_COORDINATE`），严禁导线穿过任何器件本体内部（`WIRE_CROSSES_COMPONENT_BODY`）；器件位号/型号文字盒亦须留在所属方框安全区内（`COMPONENT_TEXT_OUTSIDE_BLOCK`）。
+8. **脉冲 3：分区块视觉复核与单区块精准热修（省 Token 铁律）**：
+   - 全图保存后，通过 `sch_block_inspect.py capture` 按 `blocks` 坐标逐块导出完整高清 PNG（含四周边框与红黑文字）做细节视觉复核；
+   - 发现单个区块存在视觉或布线问题时，**严禁整张重画**，统一使用 `sch_block_inspect.py patch --block <id>` 仅清空并重绘目标区块、原生保存并仅重截该区块确认；编译层自动对 T 型交点拆段以保证标准红点、消除 `SHOWDANDLING`。
    - 必须按以下顺序执行（已固化在 `sch_save_verify.py:save_verify_and_screenshot`）：
      1. `SCH_SourceDocument.waitForPersistReady`（排空源数据写入队列）
      2. `openDocument(pageUuid)` + `waitForDocumentReady(tabId)` + `waitForAllDocsConsistent`

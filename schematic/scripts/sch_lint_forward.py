@@ -19,6 +19,7 @@ ERROR（硬阻断，只要 >0 即禁止写盘）：
   - BLOCK_OVERLAPS_TITLE_BLOCK 功能方框与右下角标题栏重叠
   - BLOCK_OVERLAP            任意两个功能方框互相重叠
   - COMPONENT_OUTSIDE_BLOCK  器件超出其所属功能方框内安全区或压住方框边线
+  - COMPONENT_TEXT_OUTSIDE_BLOCK 器件位号/型号文字盒贴近或压住所属功能方框边线
   - WIRE_HITS_BLOCK_BORDER   导线压住或穿过功能方框边线
   - CIRCUIT_OVERLAPS_BLOCK_TEXT 器件、导线、网符/网标侵入方框右下角标题文字或红字注释包围盒
   - DUPLICATE_BLOCK_OR_TEXT  写前拦截同坐标/重叠的重复方框或重复文本
@@ -1172,6 +1173,23 @@ def lint_schematic_spec(
                     "ref": mref,
                     "blockId": blk["id"],
                 })
+            # Also ensure component Designator / Value text boxes stay safely inside the block border!
+            text_margin = 6.0
+            for tbox_entry in comp.get("textBoxes") or []:
+                tb = tbox_entry["bbox"]
+                if (
+                    tb["minX"] < bb["minX"] + text_margin - EPS
+                    or tb["minY"] < bb["minY"] + text_margin - EPS
+                    or tb["maxX"] > bb["maxX"] - text_margin + EPS
+                    or tb["maxY"] > bb["maxY"] - text_margin + EPS
+                ):
+                    errors.append({
+                        "code": "COMPONENT_TEXT_OUTSIDE_BLOCK",
+                        "message": f"Component '{mref}' ({comp['designator']}) {tbox_entry['kind']} text '{tbox_entry['label']}' box {tb} is too close to/outside block '{blk['id']}' border {bb} (margin={text_margin}).",
+                        "ref": mref,
+                        "blockId": blk["id"],
+                        "textKind": tbox_entry["kind"],
+                    })
 
     # Wires must not hit/cross block borders or overlap block titles/notes
     for seg in all_segments:

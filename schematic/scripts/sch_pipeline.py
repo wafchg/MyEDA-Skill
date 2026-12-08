@@ -132,8 +132,43 @@ def _build_ops_from_spec(spec: Dict[str, Any], truth_cache: Dict[str, Any]) -> L
     for idx in range(len(wires_raw)):
         islands.setdefault(uf_find(idx), []).append(idx)
 
+    # Auto-split T-junction segments within each connected island so JLCEDA Pro ALWAYS renders
+    # crisp red junction dots (never grey SHOWDANDLING dots when an endpoint lands mid-segment!)
+    def _split_island_segments(segs: List[tuple[float, float, float, float]]) -> List[List[List[float]]]:
+        endpoints: List[tuple[float, float]] = []
+        for x1, y1, x2, y2 in segs:
+            endpoints.append((x1, y1))
+            endpoints.append((x2, y2))
+
+        split_branches: List[List[List[float]]] = []
+        for x1, y1, x2, y2 in segs:
+            if abs(y1 - y2) < 1e-6:  # Horizontal segment
+                lo, hi = min(x1, x2), max(x1, x2)
+                cuts = sorted({
+                    round(px, 4) for px, py in endpoints
+                    if abs(py - y1) < 1e-6 and lo + 1e-4 < px < hi - 1e-4
+                })
+                pts_x = [lo, *cuts, hi]
+                for k in range(len(pts_x) - 1):
+                    split_branches.append([[pts_x[k], y1], [pts_x[k + 1], y1]])
+            elif abs(x1 - x2) < 1e-6:  # Vertical segment
+                lo, hi = min(y1, y2), max(y1, y2)
+                cuts = sorted({
+                    round(py, 4) for px, py in endpoints
+                    if abs(px - x1) < 1e-6 and lo + 1e-4 < py < hi - 1e-4
+                })
+                pts_y = [lo, *cuts, hi]
+                for k in range(len(pts_y) - 1):
+                    split_branches.append([[x1, pts_y[k]], [x1, pts_y[k + 1]]])
+            else:
+                split_branches.append([[x1, y1], [x2, y2]])
+        return split_branches
+
     for idxs in islands.values():
-        branches = [wires_raw[i]["line"] for i in idxs]
+        island_flat_segs: List[tuple[float, float, float, float]] = []
+        for i in idxs:
+            island_flat_segs.extend(wire_segs[i])
+        branches = _split_island_segments(island_flat_segs)
         nets = [wires_raw[i]["net"] for i in idxs if wires_raw[i].get("net")]
         op = {"op": "add_wire", "branches": branches}
         if nets:
