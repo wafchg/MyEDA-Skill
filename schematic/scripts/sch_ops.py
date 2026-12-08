@@ -395,3 +395,148 @@ def apply_schematic_ops(
         args={"identity": identity, "operations": operations},
         timeout_ms=timeout_ms,
     )
+
+
+def apply_block_frames_and_texts(
+    client: EdaCliClient,
+    session_id: str,
+    identity: Dict[str, Any],
+    blocks: List[Dict[str, Any]],
+    timeout_ms: int = 90000,
+) -> Dict[str, Any]:
+    """
+    Draw crisp black module block frames (SCH_PrimitiveRectangle.create),
+    bottom-right black module titles (RIGHT_BOTTOM align=9), and optional red notes (#FF0000)
+    via SCH_PrimitiveText.create.
+    Must be called before native_save_and_persist() so frames & texts are saved together.
+    """
+    if not blocks:
+        return {"rectCount": 0, "textCount": 0, "rects": [], "texts": []}
+
+    js = """
+    const { identity, blocks } = __CLI__.args;
+    const tabId = await eda.dmt_EditorControl.openDocument(identity.pageUuid);
+    if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000))) {
+      throw new Error(`BLOCK_DRAW_PAGE_NOT_READY: pageUuid=${identity.pageUuid}`);
+    }
+    await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 });
+
+    const rects = [];
+    const texts = [];
+
+    for (const blk of blocks) {
+      const bx = Number(blk.x);
+      const by = Number(blk.y);
+      const bw = Number(blk.width);
+      const bh = Number(blk.height);
+      const topLeftX = bx;
+      const topLeftY = by + bh; // Y-up coordinates: top edge is y + height
+
+      // Crisp thin black border, no fill
+      const rectObj = await eda.sch_PrimitiveRectangle.create(
+        topLeftX,
+        topLeftY,
+        bw,
+        bh,
+        0,
+        0,
+        '#000000',
+        'none',
+        1
+      );
+      if (!rectObj) {
+        throw new Error(`RECT_CREATE_FAILED: block=${blk.id}`);
+      }
+      rects.push({
+        blockId: blk.id || '',
+        primitiveId: rectObj.getState_PrimitiveId(),
+        topLeftX,
+        topLeftY,
+        width: bw,
+        height: bh
+      });
+
+      // Bottom-right black module title (alignMode = 9 -> RIGHT_BOTTOM)
+      const title = String(blk.title || '').trim();
+      if (title) {
+        const tx = blk.titleX !== undefined ? Number(blk.titleX) : (bx + bw - 10);
+        const ty = blk.titleY !== undefined ? Number(blk.titleY) : (by + 8);
+        const tSize = blk.titleFontSize !== undefined ? Number(blk.titleFontSize) : 12;
+        const tObj = await eda.sch_PrimitiveText.create(
+          tx,
+          ty,
+          title,
+          0,
+          '#000000',
+          null,
+          tSize,
+          false,
+          false,
+          false,
+          9
+        );
+        if (!tObj) {
+          throw new Error(`TITLE_TEXT_CREATE_FAILED: block=${blk.id}`);
+        }
+        texts.push({
+          blockId: blk.id || '',
+          kind: 'title',
+          primitiveId: tObj.getState_PrimitiveId(),
+          content: title,
+          x: tx,
+          y: ty,
+          color: '#000000'
+        });
+      }
+
+      // Optional red special notes (#FF0000)
+      for (let ni = 0; ni < (blk.notes || []).length; ni++) {
+        const note = blk.notes[ni];
+        const ntext = String(note.text || '').trim();
+        if (!ntext) continue;
+        const nx = Number(note.x);
+        const ny = Number(note.y);
+        const nSize = note.fontSize !== undefined ? Number(note.fontSize) : 11;
+        const nAlign = note.alignMode !== undefined ? Number(note.alignMode) : 1;
+        const nColor = note.color || '#FF0000';
+        const nObj = await eda.sch_PrimitiveText.create(
+          nx,
+          ny,
+          ntext,
+          0,
+          nColor,
+          null,
+          nSize,
+          false,
+          false,
+          false,
+          nAlign
+        );
+        if (!nObj) {
+          throw new Error(`NOTE_TEXT_CREATE_FAILED: block=${blk.id}, note=${ni}`);
+        }
+        texts.push({
+          blockId: blk.id || '',
+          kind: `note[${ni}]`,
+          primitiveId: nObj.getState_PrimitiveId(),
+          content: ntext,
+          x: nx,
+          y: ny,
+          color: nColor
+        });
+      }
+    }
+
+    return {
+      rectCount: rects.length,
+      textCount: texts.length,
+      rects,
+      texts
+    };
+    """
+    return client.invoke_js(
+        session_id,
+        js,
+        args={"identity": identity, "blocks": blocks},
+        timeout_ms=timeout_ms,
+    )

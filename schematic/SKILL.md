@@ -29,6 +29,10 @@ description: >-
 5. **网络文字零重复 & 同模块共用地线（L2 硬/软约束）**：
    - `SCH_SourcePrimitiveWire.add` 传 `net` 会在每段导线上渲染可见网络名文字！因此：**只要同一物理连通导线团上已接电源/地符号（`netFlag`）或显式网标（`netLabel`），导线本身禁止再传 `net`**，避免多个重复网络名文字叠在一起（L2 硬拦截 `REDUNDANT_NET_TEXT_ON_WIRE` / `DUPLICATE_NET_LABEL_ON_SAME_ISLAND`）。
    - 同一紧凑功能模块（如 LDO/DCDC 电源模块）内，优先拉一条干净的底部水平公共地线汇流到 **1 个** `GND` 符号，避免满屏零碎重复地符号（L2 告警 `FRAGMENTED_GROUND_FLAGS`）。
+6. **功能分块边框、右下角标注与防隐形叠字（L2 硬约束）**：
+   - **先分功能模块，再铺满方框，再在框内布局**：在默认 A4 内图框（`x: 20~1150, y: 20~805`）扣除右下角标题栏（`x: 455~1165, y: 5~195`）后的 L 型剩余区域内，用黑色细线无填充矩形（`blocks`）行列对齐铺满，边框间留均匀窄缝。
+   - **右下角黑字模块名 + 特殊说明红字注释**：每个方框内部右下角必须用黑色右对齐文字注明模块名称/功能；如有特殊说明，用红色字体（`#FF0000`）写注释。
+   - **硬避让 + 双重防隐形叠层**：所有器件、导线、网符/网标均严禁压框线或压住模块标题/红字注释；保存后必须反读画布全部矩形和文本，严禁出现“表面看是一个字/框、拖动发现多层重合叠加”的问题（`DUPLICATE_STACKED_TEXT_ON_CANVAS` / `DUPLICATE_STACKED_RECT_ON_CANVAS`）。
    - 必须按以下顺序执行（已固化在 `sch_save_verify.py:save_verify_and_screenshot`）：
      1. `SCH_SourceDocument.waitForPersistReady`（排空源数据写入队列）
      2. `openDocument(pageUuid)` + `waitForDocumentReady(tabId)` + `waitForAllDocsConsistent`

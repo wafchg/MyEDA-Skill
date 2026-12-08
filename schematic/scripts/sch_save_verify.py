@@ -182,14 +182,24 @@ def verify_post_save_consistency(
     expected_components: Optional[List[Dict[str, Any]]] = None,
     expected_min_wires: int = 0,
     expected_min_net_flags: int = 0,
+    expected_rects: Optional[int] = None,
+    expected_texts: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     MUST be called AFTER native_save_and_persist().
-    Waits for canvas consistency, then reads back every expected component via Source.get
-    and cross-checks canvas primitives (SCH_PrimitiveComponent.getAll / SCH_PrimitiveWire.getAll).
+    Waits for canvas consistency, then reads back every expected component via Source.get,
+    cross-checks canvas primitives (components, wires, netFlags), and verifies rectangles/texts
+    have exact counts with ZERO invisible stacked duplicates!
     """
     js = """
-    const { identity, expectedComponents, expectedMinWires, expectedMinNetFlags } = __CLI__.args;
+    const {
+      identity,
+      expectedComponents,
+      expectedMinWires,
+      expectedMinNetFlags,
+      expectedRects,
+      expectedTexts
+    } = __CLI__.args;
     const baseId = {
       projectId: identity.projectId,
       schematicName: identity.schematicName,
@@ -226,6 +236,8 @@ def verify_post_save_consistency(
     const allComps = await eda.sch_PrimitiveComponent.getAll('part');
     const allFlags = await eda.sch_PrimitiveComponent.getAll('netflag');
     const allWires = await eda.sch_PrimitiveWire.getAll();
+    const allRects = (await eda.sch_PrimitiveRectangle.getAll()) || [];
+    const allTexts = (await eda.sch_PrimitiveText.getAll()) || [];
 
     const issues = [];
     if (missingComponents.length > 0) {
@@ -240,6 +252,55 @@ def verify_post_save_consistency(
     if ((allFlags?.length || 0) < expectedMinNetFlags) {
       issues.push(`Canvas netflag count (${allFlags?.length || 0}) < expected (${expectedMinNetFlags})`);
     }
+    if (expectedRects !== null && expectedRects !== undefined && allRects.length !== expectedRects) {
+      issues.push(`Canvas rectangle count (${allRects.length}) != expected (${expectedRects})`);
+    }
+    if (expectedTexts !== null && expectedTexts !== undefined && allTexts.length !== expectedTexts) {
+      issues.push(`Canvas text count (${allTexts.length}) != expected (${expectedTexts})`);
+    }
+
+    // 4. 写后防隐形叠字 / 叠框检测（杜绝表面看是一个字、拖动发现叠了一堆）
+    const textSnapshots = allTexts.map(t => ({
+      id: t.getState_PrimitiveId(),
+      x: Number(t.getState_X()),
+      y: Number(t.getState_Y()),
+      content: String(t.getState_Content() || '')
+    }));
+    const duplicateTexts = [];
+    for (let i = 0; i < textSnapshots.length; i++) {
+      for (let j = i + 1; j < textSnapshots.length; j++) {
+        const a = textSnapshots[i];
+        const b = textSnapshots[j];
+        if (Math.abs(a.x - b.x) < 5 && Math.abs(a.y - b.y) < 5) {
+          duplicateTexts.push({ a, b });
+          issues.push(`DUPLICATE_STACKED_TEXT_ON_CANVAS: '${a.content}' (${a.id}) & '${b.content}' (${b.id}) coincident at (${a.x},${a.y})`);
+        }
+      }
+    }
+
+    const rectSnapshots = allRects.map(r => ({
+      id: r.getState_PrimitiveId(),
+      x: Number(r.getState_TopLeftX()),
+      y: Number(r.getState_TopLeftY()),
+      w: Number(r.getState_Width()),
+      h: Number(r.getState_Height())
+    }));
+    const duplicateRects = [];
+    for (let i = 0; i < rectSnapshots.length; i++) {
+      for (let j = i + 1; j < rectSnapshots.length; j++) {
+        const a = rectSnapshots[i];
+        const b = rectSnapshots[j];
+        if (
+          Math.abs(a.x - b.x) < 5 &&
+          Math.abs(a.y - b.y) < 5 &&
+          Math.abs(a.w - b.w) < 5 &&
+          Math.abs(a.h - b.h) < 5
+        ) {
+          duplicateRects.push({ a, b });
+          issues.push(`DUPLICATE_STACKED_RECT_ON_CANVAS: ${a.id} & ${b.id} coincident at (${a.x},${a.y},${a.w}x${a.h})`);
+        }
+      }
+    }
 
     return {
       ok: issues.length === 0,
@@ -248,8 +309,12 @@ def verify_post_save_consistency(
         canvasComponents: allComps?.length || 0,
         canvasNetFlags: allFlags?.length || 0,
         canvasWires: allWires?.length || 0,
+        canvasRects: allRects.length,
+        canvasTexts: allTexts.length,
         sourceVerifiedComponents: verifiedComponents.length
       },
+      duplicateTexts,
+      duplicateRects,
       verifiedComponents,
       missingComponents,
       issues
@@ -263,6 +328,8 @@ def verify_post_save_consistency(
             "expectedComponents": expected_components or [],
             "expectedMinWires": expected_min_wires,
             "expectedMinNetFlags": expected_min_net_flags,
+            "expectedRects": expected_rects,
+            "expectedTexts": expected_texts,
         },
         timeout_ms=90000,
     )

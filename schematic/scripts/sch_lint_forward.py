@@ -15,12 +15,20 @@ ERROR（硬阻断，只要 >0 即禁止写盘）：
   - WIRE_HITS_FOREIGN_PIN    导线穿过或踩中非目标网络/非端点器件引脚热点
   - REDUNDANT_NET_TEXT_ON_WIRE 同一物理连通导线团上，导线自带 net 与电源/地符号、网标或其它导线 net 重复（会导致嘉立创渲染多个重叠网络文字）
   - DUPLICATE_NET_LABEL_ON_SAME_ISLAND 同一物理连通导线团上存在重复的同名网标或“电源/地符号 + 同名网标”双标
+  - BLOCK_OUT_OF_SHEET       功能方框超出默认 A4 内图框边界
+  - BLOCK_OVERLAPS_TITLE_BLOCK 功能方框与右下角标题栏重叠
+  - BLOCK_OVERLAP            任意两个功能方框互相重叠
+  - COMPONENT_OUTSIDE_BLOCK  器件超出其所属功能方框内安全区或压住方框边线
+  - WIRE_HITS_BLOCK_BORDER   导线压住或穿过功能方框边线
+  - CIRCUIT_OVERLAPS_BLOCK_TEXT 器件、导线、网符/网标侵入方框右下角标题文字或红字注释包围盒
+  - DUPLICATE_BLOCK_OR_TEXT  写前拦截同坐标/重叠的重复方框或重复文本
 
 WARNING（提示；传 --strict 时升级为阻断）：
   - SINGLE_ENDED_NET         命名网络（网标/网符）全图仅出现一次，疑似悬空或拼写错误
   - TIGHT_COMPONENT_CLEARANCE 器件本体间距小于最小安全裕量
-  - TITLE_BLOCK_PROXIMITY    器件落入默认 A4 图框标题栏区域附近
+  - TITLE_BLOCK_PROXIMITY    未分块时器件落入默认 A4 图框标题栏区域附近
   - FRAGMENTED_GROUND_FLAGS  同一局部模块内存在多个邻近的分散地符号，建议共用地线汇流减少地符号数量
+  - BLOCK_SPACE_UNDERUTILIZED 定义了功能方框但总铺框面积占扣除标题栏可用面积比例偏低
 """
 
 from __future__ import annotations
@@ -39,6 +47,105 @@ if str(SCRIPT_DIR) not in sys.path:
 from sch_truth_pull import _part_cache_key
 
 EPS = 1e-6
+
+# Default JLCEDA Pro A4 Drawing-Symbol_A4 inner usable bounds & lower-right title block (10mil units)
+A4_INNER_BBOX = {"minX": 20.0, "minY": 20.0, "maxX": 1150.0, "maxY": 805.0}
+A4_TITLE_BLOCK_BBOX = {"minX": 455.0, "minY": 5.0, "maxX": 1165.0, "maxY": 195.0}
+
+
+def estimate_text_bbox(
+    text: str,
+    x: float,
+    y: float,
+    font_size: float = 12.0,
+    align_mode: int = 1,
+) -> Dict[str, float]:
+    """
+    Conservative axis-aligned bounding box for schematic text (10mil units).
+    CJK characters count as ~1.1 * font_size wide; ASCII as ~0.65 * font_size.
+    align_mode follows ESCH_PrimitiveTextAlignMode:
+      1=LEFT_TOP, 2=LEFT_MIDDLE, 3=LEFT_BOTTOM,
+      4=CENTER_TOP, 5=CENTER, 6=CENTER_BOTTOM,
+      7=RIGHT_TOP, 8=RIGHT_MIDDLE, 9=RIGHT_BOTTOM
+    """
+    lines = str(text or "").splitlines() or [""]
+    max_w = 0.0
+    for ln in lines:
+        w = 0.0
+        for ch in ln:
+            w += font_size * (1.15 if ord(ch) > 127 else 0.68)
+        max_w = max(max_w, w)
+    width = max(max_w, font_size)
+    height = max(font_size * 1.25 * len(lines), font_size * 1.2)
+
+    # Horizontal alignment
+    if align_mode in (7, 8, 9):  # RIGHT_*
+        min_x, max_x = x - width, x
+    elif align_mode in (4, 5, 6):  # CENTER_*
+        min_x, max_x = x - width / 2.0, x + width / 2.0
+    else:  # LEFT_*
+        min_x, max_x = x, x + width
+
+    # Vertical alignment (Y-up)
+    if align_mode in (1, 4, 7):  # *_TOP
+        min_y, max_y = y - height, y
+    elif align_mode in (2, 5, 8):  # *_MIDDLE
+        min_y, max_y = y - height / 2.0, y + height / 2.0
+    else:  # *_BOTTOM (3, 6, 9)
+        min_y, max_y = y, y + height
+
+    return {
+        "minX": round(min_x, 2),
+        "minY": round(min_y, 2),
+        "maxX": round(max_x, 2),
+        "maxY": round(max_y, 2),
+    }
+
+
+def _segment_intersects_bbox(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    box: Dict[str, float],
+) -> bool:
+    """True if an orthogonal segment intersects or lies inside box."""
+    smin_x, smax_x = min(x1, x2), max(x1, x2)
+    smin_y, smax_y = min(y1, y2), max(y1, y2)
+    return (
+        smax_x >= box["minX"] - EPS
+        and smin_x <= box["maxX"] + EPS
+        and smax_y >= box["minY"] - EPS
+        and smin_y <= box["maxY"] + EPS
+    )
+
+
+def _segment_hits_box_border(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    box: Dict[str, float],
+    margin: float = 5.0,
+) -> bool:
+    """True if an orthogonal segment touches/crosses the 4 border edges (within margin) of a block."""
+    # Check if segment stays strictly inside inner box [minX+margin, maxX-margin] x [minY+margin, maxY-margin]
+    # or strictly outside outer box [minX-margin, maxX+margin] x [minY-margin, maxY+margin]
+    smin_x, smax_x = min(x1, x2), max(x1, x2)
+    smin_y, smax_y = min(y1, y2), max(y1, y2)
+    strictly_inside = (
+        smin_x >= box["minX"] + margin - EPS
+        and smax_x <= box["maxX"] - margin + EPS
+        and smin_y >= box["minY"] + margin - EPS
+        and smax_y <= box["maxY"] - margin + EPS
+    )
+    strictly_outside = (
+        smax_x <= box["minX"] - margin + EPS
+        or smin_x >= box["maxX"] + margin - EPS
+        or smax_y <= box["minY"] - margin + EPS
+        or smin_y >= box["maxY"] + margin - EPS
+    )
+    return not (strictly_inside or strictly_outside)
 
 
 def _transform_point(
@@ -218,11 +325,11 @@ def lint_schematic_spec(
             "pins": world_pins,
         }
 
-        # Title-block proximity warning (default A4 lower-right title block heuristic)
-        if body_bbox and body_bbox["maxX"] > 450 and body_bbox["minY"] < 150:
+        # Title-block proximity warning (only when blocks are not explicitly defined)
+        if not (spec.get("blocks") or []) and body_bbox and _bbox_overlap(body_bbox, A4_TITLE_BLOCK_BBOX):
             warnings.append({
                 "code": "TITLE_BLOCK_PROXIMITY",
-                "message": f"Component '{ref}' ({des}) bbox {body_bbox} is close to/overlapping default A4 title block area (x>450, y<150).",
+                "message": f"Component '{ref}' ({des}) bbox {body_bbox} overlaps default A4 title block area.",
                 "ref": ref,
             })
 
@@ -540,6 +647,201 @@ def lint_schematic_spec(
                 "net": n,
             })
 
+    # 5. Validate functional block frames, bottom-right titles, red notes, and anti-duplicate rules
+    blocks_raw = spec.get("blocks") or []
+    resolved_blocks: List[Dict[str, Any]] = []
+    all_block_texts: List[Dict[str, Any]] = []
+    block_margin = 10.0  # Keep circuit >= 100mil away from block border
+
+    for b_idx, blk in enumerate(blocks_raw):
+        bid = str(blk.get("id") or f"block_{b_idx}")
+        bx = float(blk["x"])
+        by = float(blk["y"])
+        bw = float(blk["width"])
+        bh = float(blk["height"])
+        bbox = {"minX": bx, "minY": by, "maxX": bx + bw, "maxY": by + bh}
+        title = str(blk.get("title") or "").strip()
+        title_size = float(blk.get("titleFontSize", 12.0))
+        title_x = float(blk.get("titleX", bbox["maxX"] - 10.0))
+        title_y = float(blk.get("titleY", bbox["minY"] + 8.0))
+        title_bbox = estimate_text_bbox(title, title_x, title_y, font_size=title_size, align_mode=9) if title else None
+
+        # A4 inner sheet bounds check
+        if (
+            bbox["minX"] < A4_INNER_BBOX["minX"] - EPS
+            or bbox["minY"] < A4_INNER_BBOX["minY"] - EPS
+            or bbox["maxX"] > A4_INNER_BBOX["maxX"] + EPS
+            or bbox["maxY"] > A4_INNER_BBOX["maxY"] + EPS
+        ):
+            errors.append({
+                "code": "BLOCK_OUT_OF_SHEET",
+                "message": f"Block '{bid}' ({title}) bbox {bbox} exceeds A4 inner sheet {A4_INNER_BBOX}.",
+                "blockId": bid,
+            })
+
+        # Title-block collision check
+        if _bbox_overlap(bbox, A4_TITLE_BLOCK_BBOX):
+            errors.append({
+                "code": "BLOCK_OVERLAPS_TITLE_BLOCK",
+                "message": f"Block '{bid}' ({title}) bbox {bbox} overlaps A4 lower-right title block {A4_TITLE_BLOCK_BBOX}.",
+                "blockId": bid,
+            })
+
+        if title and title_bbox:
+            all_block_texts.append({
+                "blockId": bid,
+                "kind": "title",
+                "text": title,
+                "x": title_x,
+                "y": title_y,
+                "bbox": title_bbox,
+            })
+
+        for n_idx, note in enumerate(blk.get("notes") or []):
+            ntext = str(note.get("text") or "").strip()
+            if not ntext:
+                continue
+            nx = float(note["x"])
+            ny = float(note["y"])
+            nsize = float(note.get("fontSize", 11.0))
+            nalign = int(note.get("alignMode", 1))
+            nbbox = estimate_text_bbox(ntext, nx, ny, font_size=nsize, align_mode=nalign)
+            all_block_texts.append({
+                "blockId": bid,
+                "kind": f"note[{n_idx}]",
+                "text": ntext,
+                "x": nx,
+                "y": ny,
+                "bbox": nbbox,
+            })
+
+        resolved_blocks.append({
+            "id": bid,
+            "title": title,
+            "bbox": bbox,
+            "members": [str(m) for m in (blk.get("members") or [])],
+            "titleBBox": title_bbox,
+        })
+
+    # Block-to-block overlap & duplicate block check
+    for i in range(len(resolved_blocks)):
+        for j in range(i + 1, len(resolved_blocks)):
+            ba, bb = resolved_blocks[i], resolved_blocks[j]
+            if (
+                abs(ba["bbox"]["minX"] - bb["bbox"]["minX"]) < 5.0
+                and abs(ba["bbox"]["minY"] - bb["bbox"]["minY"]) < 5.0
+                and abs(ba["bbox"]["maxX"] - bb["bbox"]["maxX"]) < 5.0
+                and abs(ba["bbox"]["maxY"] - bb["bbox"]["maxY"]) < 5.0
+            ):
+                errors.append({
+                    "code": "DUPLICATE_BLOCK_OR_TEXT",
+                    "message": f"Duplicate/coincident block frames '{ba['id']}' and '{bb['id']}'!",
+                    "blocks": [ba["id"], bb["id"]],
+                })
+            elif _bbox_overlap(ba["bbox"], bb["bbox"]):
+                errors.append({
+                    "code": "BLOCK_OVERLAP",
+                    "message": f"Blocks '{ba['id']}' ({ba['title']}) and '{bb['id']}' ({bb['title']}) overlap!",
+                    "blocks": [ba["id"], bb["id"]],
+                })
+
+    # Duplicate / overlapping block texts check
+    for i in range(len(all_block_texts)):
+        for j in range(i + 1, len(all_block_texts)):
+            ta, tb = all_block_texts[i], all_block_texts[j]
+            if _bbox_overlap(ta["bbox"], tb["bbox"]):
+                errors.append({
+                    "code": "DUPLICATE_BLOCK_OR_TEXT",
+                    "message": f"Block texts overlap: '{ta['text']}' ({ta['blockId']}.{ta['kind']}) vs '{tb['text']}' ({tb['blockId']}.{tb['kind']}).",
+                })
+
+    # Component containment inside assigned block & text clearance
+    for blk in resolved_blocks:
+        bb = blk["bbox"]
+        for mref in blk["members"]:
+            comp = resolved_comps.get(mref)
+            if not comp or not comp["bodyBBox"]:
+                continue
+            cb = comp["bodyBBox"]
+            if (
+                cb["minX"] < bb["minX"] + block_margin - EPS
+                or cb["minY"] < bb["minY"] + block_margin - EPS
+                or cb["maxX"] > bb["maxX"] - block_margin + EPS
+                or cb["maxY"] > bb["maxY"] - block_margin + EPS
+            ):
+                errors.append({
+                    "code": "COMPONENT_OUTSIDE_BLOCK",
+                    "message": f"Component '{mref}' ({comp['designator']}) bbox {cb} violates safe inner area of block '{blk['id']}' ({bb}, margin={block_margin}).",
+                    "ref": mref,
+                    "blockId": blk["id"],
+                })
+
+    # Wires must not hit/cross block borders or overlap block titles/notes
+    for seg in all_segments:
+        x1, y1, x2, y2 = seg["coords"]
+        for blk in resolved_blocks:
+            if _segment_hits_box_border(x1, y1, x2, y2, blk["bbox"], margin=5.0):
+                errors.append({
+                    "code": "WIRE_HITS_BLOCK_BORDER",
+                    "message": f"wire[{seg['wireIndex']}] hits/crosses border of block '{blk['id']}' ({blk['title']}).",
+                    "wireIndex": seg["wireIndex"],
+                    "blockId": blk["id"],
+                })
+        for bt in all_block_texts:
+            if _segment_intersects_bbox(x1, y1, x2, y2, bt["bbox"]):
+                errors.append({
+                    "code": "CIRCUIT_OVERLAPS_BLOCK_TEXT",
+                    "message": f"wire[{seg['wireIndex']}] overlaps block text '{bt['text']}' ({bt['blockId']}.{bt['kind']}).",
+                    "wireIndex": seg["wireIndex"],
+                    "blockId": bt["blockId"],
+                })
+
+    # Components & netFlags/netLabels must not overlap any block title or red note text
+    for bt in all_block_texts:
+        tb = bt["bbox"]
+        for comp in comp_list:
+            if comp["bodyBBox"] and _bbox_overlap(comp["bodyBBox"], tb):
+                errors.append({
+                    "code": "CIRCUIT_OVERLAPS_BLOCK_TEXT",
+                    "message": f"Component '{comp['ref']}' ({comp['designator']}) overlaps block text '{bt['text']}' ({bt['blockId']}.{bt['kind']}).",
+                    "ref": comp["ref"],
+                    "blockId": bt["blockId"],
+                })
+        for fl in resolved_flags:
+            fb = {"minX": fl["x"] - 10, "minY": fl["y"] - 10, "maxX": fl["x"] + 10, "maxY": fl["y"] + 10}
+            if _bbox_overlap(fb, tb):
+                errors.append({
+                    "code": "CIRCUIT_OVERLAPS_BLOCK_TEXT",
+                    "message": f"NetFlag '{fl['net']}' at ({fl['x']},{fl['y']}) overlaps block text '{bt['text']}' ({bt['blockId']}.{bt['kind']}).",
+                    "blockId": bt["blockId"],
+                })
+        for lb in resolved_labels:
+            lb_box = estimate_text_bbox(lb["net"], lb["x"], lb["y"], font_size=10.0, align_mode=3)
+            if _bbox_overlap(lb_box, tb):
+                errors.append({
+                    "code": "CIRCUIT_OVERLAPS_BLOCK_TEXT",
+                    "message": f"NetLabel '{lb['net']}' at ({lb['x']},{lb['y']}) overlaps block text '{bt['text']}' ({bt['blockId']}.{bt['kind']}).",
+                    "blockId": bt["blockId"],
+                })
+
+    # Space utilization warning when blocks are used
+    if resolved_blocks:
+        usable_area = (
+            (A4_INNER_BBOX["maxX"] - A4_INNER_BBOX["minX"]) * (A4_INNER_BBOX["maxY"] - A4_INNER_BBOX["minY"])
+            - (A4_INNER_BBOX["maxX"] - A4_TITLE_BLOCK_BBOX["minX"]) * (A4_TITLE_BLOCK_BBOX["maxY"] - A4_INNER_BBOX["minY"])
+        )
+        blocks_area = sum(
+            (b["bbox"]["maxX"] - b["bbox"]["minX"]) * (b["bbox"]["maxY"] - b["bbox"]["minY"])
+            for b in resolved_blocks
+        )
+        ratio = blocks_area / max(usable_area, 1.0)
+        if ratio < 0.70:
+            warnings.append({
+                "code": "BLOCK_SPACE_UNDERUTILIZED",
+                "message": f"Functional blocks cover only {ratio * 100:.1f}% of usable A4 area (<70%). Expand blocks to cleanly tile the sheet.",
+                "coverageRatio": round(ratio, 3),
+            })
+
     ok = len(errors) == 0
     strict_ok = ok and len(warnings) == 0
     return {
@@ -554,6 +856,8 @@ def lint_schematic_spec(
             "wireSegments": len(all_segments),
             "netFlags": len(spec.get("netFlags") or []),
             "netLabels": len(spec.get("netLabels") or []),
+            "blocks": len(resolved_blocks),
+            "blockTexts": len(all_block_texts),
         },
     }
 

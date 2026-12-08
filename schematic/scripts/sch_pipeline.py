@@ -23,7 +23,12 @@ if str(SCRIPT_DIR) not in sys.path:
 from eda_client import EdaCliClient, EdaCliError
 from sch_drc_audit import run_drc_and_netlist_audit
 from sch_lint_forward import _point_on_ortho_segment, _transform_point, lint_schematic_spec
-from sch_ops import apply_schematic_ops, ensure_schematic_identity, get_runtime_env
+from sch_ops import (
+    apply_block_frames_and_texts,
+    apply_schematic_ops,
+    ensure_schematic_identity,
+    get_runtime_env,
+)
 from sch_save_verify import (
     export_post_save_screenshot,
     native_save_and_persist,
@@ -294,6 +299,16 @@ def run_pipeline(
         batch = apply_schematic_ops(client, sid, identity, ops)
         report["stages"]["pulse2Write"] = batch["counts"]
 
+        # Optional functional block frames (crisp black rect + bottom-right title + red notes)
+        blocks = spec.get("blocks") or []
+        block_res = {"rectCount": 0, "textCount": 0}
+        if blocks:
+            block_res = apply_block_frames_and_texts(client, sid, identity, blocks)
+            report["stages"]["blockFrames"] = {
+                "rectCount": block_res["rectCount"],
+                "textCount": block_res["textCount"],
+            }
+
         # Native Save + Dual Persist Barriers + Disk Check
         disk_root = local_eprj_path.parent if (local_eprj_path and local_eprj_path.is_file()) else local_eprj_path
         save_res = native_save_and_persist(
@@ -310,7 +325,7 @@ def run_pipeline(
             "diskAfter": save_res["diskAfter"],
         }
 
-        # Post-Save Consistency Verification
+        # Post-Save Consistency Verification (including anti-duplicate rect/text readback!)
         verify_res = verify_post_save_consistency(
             client=client,
             session_id=sid,
@@ -318,6 +333,8 @@ def run_pipeline(
             expected_components=batch["created"]["components"],
             expected_min_wires=batch["counts"]["wires"],
             expected_min_net_flags=len(spec.get("netFlags") or []),
+            expected_rects=block_res["rectCount"] if blocks else None,
+            expected_texts=block_res["textCount"] if blocks else None,
         )
         report["stages"]["postSaveConsistency"] = {
             "ok": verify_res["ok"],
