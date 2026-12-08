@@ -1,0 +1,76 @@
+---
+name: MyEDA-schematic
+description: >-
+  MyEDA 原理图模块（与 PCB 模块物理分离）。当前阶段聚焦 L1 执行底座加固：
+  稳定连接嘉立创EDA专业版客户端（默认可见窗口，允许最小化与自由缩放）、
+  基于 SCH_Source* API 的器件摆放与连线、原生保存（SCH_Document.save）+
+  双屏障落盘校验 + 严格后置的一致性反读与高清截图导出。
+---
+
+# MyEDA 原理图模块（L1 执行底座）
+
+本模块专门负责 **原理图（Schematic）** 的底层执行、原生保存与一致性核验，与后续 PCB 模块物理分离。
+
+## 核心铁律（必须严格遵守）
+
+0. **运行模式要求（实测结论）**：
+   - 本地 `.eprj3` 工程**必须运行在 `HALF_OFFLINE`（半离线）或 `OFFLINE`（全离线）模式**。
+   - 实机验证已证实：`ONLINE`（在线云端）模式下 `waitForPersistReady` 返回 `notApplicable: true`，关闭会话后 `SCH_SourcePrimitiveWire.add` 写入的导线存在未上传云端而丢失的风险；半离线模式下 `.eprj3` 磁盘落盘与跨会话重开 100% 一致。
+1. **窗口模式与交互**：
+   - 默认以 **可见窗口模式（`--headless false`）** 启动，最贴近人工原生操作。
+   - 用户可随时最小化窗口或在画布内自由缩放/平移，不影响 `Source API` 绝对坐标写入与保存。
+   - 严禁关闭或中断 `origin: "user"` 的用户自开窗口；CLI 自建会话在任务结束后自动销毁（如需留给用户查看，传 `keep_open=True`）。
+2. **统一通过零依赖 Python 封装调用 CLI**：
+   - 所有命令通过 `schematic/scripts/eda_client.py` 执行（纯 Python 标准库，绕开 Windows PowerShell 丢 stdout 问题，所有 JS 自动走 `--code-file` 规避 32KB 命令行限制）。
+3. **强制内层 `ok` 校验**：
+   - 每次 `SCH_Source*` 写入都必须校验返回对象的 `res.ok`，失败立即中止并抛错。
+4. **保存 → 落盘核验 → 后置验收与截图（严格单向顺序）**：
+   - **禁止在保存完成之前执行截图或验收！**
+   - 必须按以下顺序执行（已固化在 `sch_save_verify.py:save_verify_and_screenshot`）：
+     1. `SCH_SourceDocument.waitForPersistReady`（排空源数据写入队列）
+     2. `openDocument(pageUuid)` + `waitForDocumentReady(tabId)` + `waitForAllDocsConsistent`
+     3. **`SCH_Document.save()`（原生保存，等同人工点击保存）**
+     4. 再次 `waitForPersistReady` + **本地 `.eprj3` 磁盘文件实体核验**
+     5. **后置验收**：`waitForAllDocsConsistent` → 逐件 `SCH_SourcePrimitiveComponent.get` 反读 + 画布图元数量对账
+     6. **后置截图**：优先 `SCH_ManufactureData.getPngFile`（离屏导出，最小化窗口亦可出图），失败时自动回退 `SCH_Document.renderRegion`
+
+## 模块文件清单
+
+| 文件 | 职责 |
+|---|---|
+| `scripts/eda_client.py` | CLI 自动探测、`doctor`/`mode query` 健康检查、可见窗口会话生命周期管理、`--code-file` 安全注入 |
+| `scripts/sch_ops.py` | 原理图身份三元组解析、立创库查件（`getByLcscIds` / `search`）、批量摆件/读引脚几何/画导线/放电源地与网络标签 |
+| `scripts/sch_save_verify.py` | 原生保存 + 双屏障 + `.eprj3` 磁盘核验 + 后置一致性对账 + 后置 PNG 截图导出 |
+| `scripts/sch_smoke_test.py` | 端到端实机验证脚本（含正常窗口与最小化窗口截图测试、跨会话重开落盘复核） |
+
+## 快速调用示例
+
+```python
+from pathlib import Path
+from eda_client import EdaCliClient
+from sch_ops import ensure_schematic_identity, search_device, apply_schematic_ops
+from sch_save_verify import save_verify_and_screenshot
+
+client = EdaCliClient()
+health = client.health_check()
+
+with client.session(project_path="D:/work/demo.eprj3", headless=False, keep_open=False) as sess:
+    sid = sess["sessionId"]
+    identity = ensure_schematic_identity(client, sid)
+    r_dev = search_device(client, sid, lcsc_id="C25804")[0]
+    batch = apply_schematic_ops(client, sid, identity, [
+        {"op": "add_component", "ref": "r1", "libraryUuid": r_dev["libraryUuid"], "name": r_dev["name"], "x": 100, "y": 100, "designator": "R1"},
+        {"op": "add_wire", "line": [{"pinRef": {"ref": "r1", "pin": "1"}}, {"pinRef": {"ref": "r1", "pin": "1"}, "dx": -60, "dy": 0}], "net": "VCC"},
+        {"op": "add_net_flag", "type": "Power", "net": "VCC", "point": {"pinRef": {"ref": "r1", "pin": "1"}, "dx": -60, "dy": 0}},
+    ])
+    report = save_verify_and_screenshot(
+        client=client,
+        session_id=sid,
+        identity=identity,
+        project_path="D:/work/demo.eprj3",
+        expected_components=batch["created"]["components"],
+        expected_min_wires=1,
+        expected_min_net_flags=1,
+        screenshot_path="D:/work/demo_post_save.png",
+    )
+```
