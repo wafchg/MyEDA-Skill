@@ -1,9 +1,10 @@
 """
 MyEDA Schematic - Standard Sheet Sizes & Auto-Selection (sch_sheets.py)
 统一管理嘉立创 EDA 专业版官方标准图框（A4 / A3 / A2 / A1）的真实尺寸、系统库 UUID 与智能选型：
-- 未指定图纸大小时（默认 auto）：
-  1. 规划期（Pulse 1）：根据真实器件数量、引脚规模与符号面积自动推荐最合适的标准纸张及精确内框坐标。
-  2. 校验与写入期（L2 / Pulse 2）：根据 spec.json 中 blocks / 器件的实际坐标自动匹配能容纳它们的最小标准纸张。
+- 未指定图纸大小时（默认 auto），遵循「先紧凑布局 → 再匹配最小标准图纸 → 最后微调模块外框满铺」原则：
+  1. 规划期（Pulse 1）：仅提供紧凑规模参考（advisoryOnly=True），绝不提前锁死图纸，避免强行撑大或塞爆。
+  2. 校验与写入期（L2 / Pulse 2）：根据 spec.json 中已布局的 blocks / 器件真实坐标自动匹配能容纳它们的最小标准纸张，
+     并检测“实际器件很紧凑却人为把方框撑成更大纸张”的虚胖布局。
 - 显式指定图纸大小时（命令行 --sheet 或 spec.json 的 sheetSize）：
   强制锁定该纸张进行 L2 越界校验与 Pulse 2 官方图框替换，绝不私自放大或缩小。
 """
@@ -142,20 +143,19 @@ def recommend_sheet_from_truth(
         else:
             total_symbol_area += 105.0 * 90.0
 
-    # Wiring, block frames, title/notes, and readability typically require ~1.8x padded symbol area
-    estimated_needed_area = total_symbol_area * 1.8 + comp_count * 2500.0 + total_pins * 750.0
+    # Compact layout estimate (used strictly as planning reference, NOT a hard lock)
+    estimated_needed_area = total_symbol_area * 1.35 + comp_count * 1600.0 + total_pins * 450.0
 
     chosen = "A1"
     for sz in SHEET_ORDER:
         usable = SHEET_PROFILES[sz]["usableArea"]
-        # Keep comfortable density (< 78% of usable area) and pin/component thresholds
-        if sz == "A4" and comp_count <= 28 and total_pins <= 110 and estimated_needed_area <= usable * 0.80:
+        if sz == "A4" and comp_count <= 35 and total_pins <= 130 and estimated_needed_area <= usable * 0.85:
             chosen = "A4"
             break
-        if sz == "A3" and comp_count <= 65 and total_pins <= 260 and estimated_needed_area <= usable * 0.80:
+        if sz == "A3" and comp_count <= 95 and total_pins <= 360 and estimated_needed_area <= usable * 0.85:
             chosen = "A3"
             break
-        if sz == "A2" and comp_count <= 130 and total_pins <= 520 and estimated_needed_area <= usable * 0.80:
+        if sz == "A2" and comp_count <= 180 and total_pins <= 700 and estimated_needed_area <= usable * 0.85:
             chosen = "A2"
             break
         if sz == "A1":
@@ -166,7 +166,9 @@ def recommend_sheet_from_truth(
     return {
         "size": chosen,
         "mode": "auto",
-        "reason": f"Auto-selected {chosen} for {comp_count} components / {total_pins} pins (est. area {round(estimated_needed_area)} vs usable {prof['usableArea']}).",
+        "advisoryOnly": True,
+        "workflowNote": "Do NOT lock sheet size upfront: layout each module compactly first, then fit the smallest standard sheet (A4/A3/A2/A1) to your compact layout, then fine-tune block frames to tile that sheet.",
+        "reason": f"Advisory compact estimate {chosen} for {comp_count} components / {total_pins} pins (est. area {round(estimated_needed_area)} vs usable {prof['usableArea']}).",
         "metrics": {
             "componentCount": comp_count,
             "totalPins": total_pins,
@@ -176,6 +178,19 @@ def recommend_sheet_from_truth(
         "titleBlockBBox": prof["titleBlockBBox"],
         "symbolName": prof["symbolName"],
     }
+
+
+def smallest_sheet_for_extent(width: float, height: float, pad: float = 40.0) -> str:
+    """Return the smallest standard sheet whose innerBBox can comfortably fit a compact layout of (width, height)."""
+    need_w = max(0.0, width) + pad
+    need_h = max(0.0, height) + pad
+    for sz in SHEET_ORDER:
+        inner = SHEET_PROFILES[sz]["innerBBox"]
+        avail_w = inner["maxX"] - inner["minX"]
+        avail_h = inner["maxY"] - inner["minY"]
+        if need_w <= avail_w and need_h <= avail_h:
+            return sz
+    return "A1"
 
 
 def resolve_sheet_for_spec(

@@ -41,9 +41,10 @@ description: >-
    - `SCH_SourcePrimitiveWire.add` 传 `net` 会在每段导线上渲染可见网络名文字！因此：**只要同一物理连通导线团上已接电源/地符号（`netFlag`）或显式网标（`netLabel`），导线本身禁止再传 `net`**，避免多个重复网络名文字叠在一起（L2 硬拦截 `REDUNDANT_NET_TEXT_ON_WIRE` / `DUPLICATE_NET_LABEL_ON_SAME_ISLAND`）。
    - 同一紧凑功能模块（如 LDO/DCDC 电源模块）内，优先拉一条干净的底部水平公共地线汇流到 **1 个** `GND` 符号，避免满屏零碎重复地符号（L2 告警 `FRAGMENTED_GROUND_FLAGS`）。
 6. **功能分块边框、右下角标注与防隐形叠字（L2 硬约束）**：
-   - **先分功能模块，再选定合适纸张铺满方框，再在框内布局**：未指定纸张时默认 `auto`（根据电路规模自动选定 **A4 / A3 / A2 / A1** 并于 Pulse 2 自动替换为对应官方图框；若用户指定 `sheetSize` / `--sheet` 则强制锁定该纸张）。在所选图纸内图框扣除右下角标题栏后的 L 型剩余区域内，用黑色细线无填充矩形（`blocks`）行列对齐铺满，**相邻方框间隙保持紧凑（建议 `8~12` 单位，即 80~120mil）**。
+   - **先拆功能模块，再紧凑布局，再匹配最小合适图纸，最后微调方框满铺**：未指定纸张时默认 `auto`（先按紧凑原则排好各模块电路，按实际包络自动匹配能容纳的最小 **A4 / A3 / A2 / A1** 并于 Pulse 2 自动替换为对应官方图框，严禁为了撑满大纸而拉散器件或拉长导线；若用户指定 `sheetSize` / `--sheet` 则强制锁定该纸张）。在所选图纸内图框扣除右下角标题栏后的 L 型剩余区域内，用黑色细线无填充矩形（`blocks`）行列对齐铺满，**相邻方框间隙保持紧凑（建议 `8~12` 单位，即 80~120mil）**。
+   - **单器件支路居中 & 拒绝超长走线（硬约束）**：直连两节点/母线的单电阻/单电容/单二极管必须居中摆放（`UNBALANCED_SINGLE_ELEMENT_BRANCH`）；非主母线单段导线 ≤ 260、支路单边引腿 ≤ 160（`EXCESSIVE_WIRE_LENGTH`）。
    - **右下角黑字模块名 + 特殊说明红字注释**：每个方框内部右下角必须用黑色右对齐文字注明模块名称/功能；如有特殊说明，用红色字体（`#FF0000`）写注释。
-   - **全文字真实碰撞体积（硬约束）**：不仅方框标题与红字注释有碰撞体积，**所有网络标签（`netLabel`）和器件位号/型号文字同样拥有碰撞体积**——网络标签允许紧贴在自身宿主水平导线上方，但严禁撞入器件本体/引脚编号区（`NETLABEL_OVERLAPS_COMPONENT`）、严禁压到其它导线（`NETLABEL_OVERLAPS_WIRE`）、严禁网标互相重叠（`NETLABEL_OVERLAPS_TEXT`）；导线严禁穿过器件位号或型号文字区（`WIRE_OVERLAPS_COMPONENT_TEXT`）。
+   - **全文字真实碰撞体积（硬约束）**：不仅方框标题与红字注释有碰撞体积，**所有网络标签（`netLabel`）和器件位号/型号文字同样拥有真实碰撞体积**——任何器件的位号/型号文字严禁压到其它器件符号/引脚（`COMPONENT_TEXT_OVERLAPS_COMPONENT`）或其它器件文字（`COMPONENT_TEXT_OVERLAPS_TEXT`）；网络标签允许紧贴在自身宿主水平导线上方，但严禁撞入器件本体/引脚编号区（`NETLABEL_OVERLAPS_COMPONENT`）、严禁压到其它导线（`NETLABEL_OVERLAPS_WIRE`）、严禁网标互相重叠（`NETLABEL_OVERLAPS_TEXT`）；导线严禁穿过器件位号或型号文字区（`WIRE_OVERLAPS_COMPONENT_TEXT`）。
    - **双重防隐形叠层**：保存后必须反读画布全部矩形和文本，严禁出现“表面看是一个字/框、拖动发现多层重合叠加”的问题（`DUPLICATE_STACKED_TEXT_ON_CANVAS` / `DUPLICATE_STACKED_RECT_ON_CANVAS`）。
 7. **电气完整性、引脚扇出与栅格铁律（L2 硬约束）**：
    - **未接引脚必打绿叉 `×`**：每个器件的未用引脚必须在 `spec.noConnect` 中显式声明，由 `SCH_SourcePin.setNoConnect` 自动打上绿色 No-Connect 标记（`UNCONNECTED_PIN_WITHOUT_NC`）。

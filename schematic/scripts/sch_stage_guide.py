@@ -32,6 +32,26 @@ ERROR_HINTS: Dict[str, Dict[str, str]] = {
         "stage": "planning",
         "hint": "拉开冲突器件坐标，参考 truth_cache.json 中的 bodyBBox 留足 ≥20 单位间距。",
     },
+    "COMPONENT_TEXT_OVERLAPS_COMPONENT": {
+        "stage": "planning",
+        "hint": "器件位号/型号文字压到相邻器件符号！并排竖放阻容/二极管右侧文字宽达 45~65 单位，请将水平间距拉大至 ≥80~100 单位。",
+    },
+    "COMPONENT_TEXT_OVERLAPS_TEXT": {
+        "stage": "planning",
+        "hint": "两个器件的位号/型号文字重叠，请拉开它们之间的水平或垂直间距。",
+    },
+    "UNBALANCED_SINGLE_ELEMENT_BRANCH": {
+        "stage": "planning",
+        "hint": "单电阻/单电容/单二极管支路偏在一头！请按报错提示将器件平移至上下/左右两节点中点居中。",
+    },
+    "EXCESSIVE_WIRE_LENGTH": {
+        "stage": "wiring",
+        "hint": "存在无意义的超长走线或超长引腿（>260 / >160）！请拉近关联器件或将公共电源/地母线向器件收紧。",
+    },
+    "OVERSIZED_SHEET_FOR_LAYOUT": {
+        "stage": "planning",
+        "hint": "当前图纸偏大、留白过多！请先按紧凑原则排好模块，收缩至更小的标准纸张（如 A3），再微调方框满铺。",
+    },
     "BLOCK_OUT_OF_SHEET": {
         "stage": "planning",
         "hint": "方框超出当前所选图纸（A4/A3/A2/A1）内框，请收缩至报告中 innerBBox 范围内，或在未锁定纸张时升级至更大标准纸张。",

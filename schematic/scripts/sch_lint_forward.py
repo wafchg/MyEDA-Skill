@@ -59,7 +59,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from sch_sheets import SHEET_PROFILES, resolve_sheet_for_spec, sheet_usable_area
+from sch_sheets import SHEET_ORDER, SHEET_PROFILES, resolve_sheet_for_spec, sheet_usable_area, smallest_sheet_for_extent
 from sch_truth_pull import _part_cache_key
 
 EPS = 1e-6
@@ -372,30 +372,39 @@ def lint_schematic_spec(
         else:
             full_bbox = body_bbox
 
-        # Derive conservative collision boxes for component Designator & Name/Value text
+        # Derive realistic collision boxes for component Designator & Name/Value text
         comp_text_boxes: List[Dict[str, Any]] = []
         if body_bbox:
+            def _text_width(s: str, char_w: float = 5.8, cjk_w: float = 10.5) -> float:
+                total = 0.0
+                for ch in s:
+                    total += cjk_w if ord(ch) > 127 else char_w
+                return max(16.0, total)
+
             des_str = des or ref
-            des_w = max(16.0, len(des_str) * 6.5)
-            val_str = str(comp.get("value") or t_entry["device"].get("name") or "")
-            # 2-pin passives display short values (e.g. "5.1kΩ"/"10uF"); ICs/switches display device name
-            if len(geom.get("pins") or []) <= 2:
-                val_w = 24.0
-            else:
-                val_chars = min(len(val_str), 16)
-                val_w = max(24.0, val_chars * 5.8)
+            des_w = _text_width(des_str, char_w=6.2, cjk_w=10.5)
+            val_str = str(comp.get("value") or t_entry["device"].get("name") or "").strip()
+            val_disp = val_str[:20]
+            val_w = max(24.0, _text_width(val_disp, char_w=5.8, cjk_w=10.5))
 
             rot_norm = int(round(rot)) % 360
-            if rot_norm in (90, 270) and (body_bbox["maxX"] - body_bbox["minX"]) <= 22.0:
-                # Vertical passive (e.g. rotated capacitor/resistor): text sits on the right side
+            body_w = body_bbox["maxX"] - body_bbox["minX"]
+            body_h = body_bbox["maxY"] - body_bbox["minY"]
+            is_vertical_2pin = (
+                len(geom.get("pins") or []) <= 2
+                and (rot_norm in (90, 270) or (body_w <= 26.0 and body_h >= body_w * 1.15))
+            )
+            if is_vertical_2pin:
+                # Vertical passive/diode/cap: both Designator and Value render on the right side in JLCEDA
+                right_w = max(des_w, val_w)
                 comp_text_boxes.append({
                     "kind": "designator_value_right",
-                    "label": f"{des_str}",
+                    "label": f"{des_str} {val_disp}".strip(),
                     "bbox": {
                         "minX": round(body_bbox["maxX"] + 2.0, 2),
-                        "maxX": round(body_bbox["maxX"] + 2.0 + max(des_w, 22.0), 2),
-                        "minY": round(body_bbox["minY"] - 2.0, 2),
-                        "maxY": round(body_bbox["maxY"] + 2.0, 2),
+                        "maxX": round(body_bbox["maxX"] + 2.0 + right_w, 2),
+                        "minY": round(body_bbox["minY"] - 4.0, 2),
+                        "maxY": round(body_bbox["maxY"] + 4.0, 2),
                     },
                 })
             else:
@@ -413,7 +422,7 @@ def lint_schematic_spec(
                 bottom_ref_y = min(body_bbox["minY"], full_bbox["minY"]) if full_bbox else body_bbox["minY"]
                 comp_text_boxes.append({
                     "kind": "value_or_name",
-                    "label": val_str[:16],
+                    "label": val_disp,
                     "bbox": {
                         "minX": round(body_bbox["minX"], 2),
                         "maxX": round(body_bbox["minX"] + val_w, 2),
@@ -481,6 +490,48 @@ def lint_schematic_spec(
                         "message": f"Components '{a['ref']}' and '{b['ref']}' clearance is {dist:.1f} (< {min_clearance}).",
                         "refs": [a["ref"], b["ref"]],
                         "clearance": round(dist, 2),
+                    })
+
+            # Hard gate: component A text must NEVER collide with component B symbol/body or component B text
+            b_sym_box = b["fullBBox"] or b["bodyBBox"]
+            a_sym_box = a["fullBBox"] or a["bodyBBox"]
+            for tb_a in a.get("textBoxes") or []:
+                if b_sym_box and _bbox_overlap(tb_a["bbox"], b_sym_box):
+                    errors.append({
+                        "code": "COMPONENT_TEXT_OVERLAPS_COMPONENT",
+                        "message": (
+                            f"Component '{a['ref']}' ({a['designator']}) text '{tb_a['label']}' "
+                            f"overlaps component '{b['ref']}' ({b['designator']}) symbol! "
+                            f"Increase spacing between '{a['ref']}' and '{b['ref']}'."
+                        ),
+                        "refs": [a["ref"], b["ref"]],
+                        "textOwner": a["ref"],
+                        "textBBox": tb_a["bbox"],
+                        "targetBBox": b_sym_box,
+                    })
+                for tb_b in b.get("textBoxes") or []:
+                    if _bbox_overlap(tb_a["bbox"], tb_b["bbox"]):
+                        errors.append({
+                            "code": "COMPONENT_TEXT_OVERLAPS_TEXT",
+                            "message": (
+                                f"Component '{a['ref']}' text '{tb_a['label']}' overlaps "
+                                f"component '{b['ref']}' text '{tb_b['label']}'!"
+                            ),
+                            "refs": [a["ref"], b["ref"]],
+                        })
+            for tb_b in b.get("textBoxes") or []:
+                if a_sym_box and _bbox_overlap(tb_b["bbox"], a_sym_box):
+                    errors.append({
+                        "code": "COMPONENT_TEXT_OVERLAPS_COMPONENT",
+                        "message": (
+                            f"Component '{b['ref']}' ({b['designator']}) text '{tb_b['label']}' "
+                            f"overlaps component '{a['ref']}' ({a['designator']}) symbol! "
+                            f"Increase spacing between '{b['ref']}' and '{a['ref']}'."
+                        ),
+                        "refs": [b["ref"], a["ref"]],
+                        "textOwner": b["ref"],
+                        "textBBox": tb_b["bbox"],
+                        "targetBBox": a_sym_box,
                     })
 
     # Helper to resolve spec point (either [x, y] or {"pinRef": {"ref", "pin"}, "dx", "dy"})
@@ -1250,7 +1301,135 @@ def lint_schematic_spec(
                     "blockId": bt["blockId"],
                 })
 
-    # Space utilization warning when blocks are used
+    # 6. Hard Gate: Excessive non-bus wire length & single-element branch centering
+    def _seg_len(s: Dict[str, Any]) -> float:
+        x1, y1, x2, y2 = s["coords"]
+        return math.hypot(x2 - x1, y2 - y1)
+
+    def _seg_is_horizontal(s: Dict[str, Any]) -> bool:
+        x1, y1, x2, y2 = s["coords"]
+        return abs(y1 - y2) <= EPS and abs(x1 - x2) > EPS
+
+    def _seg_is_vertical(s: Dict[str, Any]) -> bool:
+        x1, y1, x2, y2 = s["coords"]
+        return abs(x1 - x2) <= EPS and abs(y1 - y2) > EPS
+
+    # Count how many orthogonal/branch taps attach along each segment to distinguish shared power/GND rails from long legs
+    seg_branch_taps: List[int] = [0] * len(all_segments)
+    for si, sa in enumerate(all_segments):
+        ax1, ay1, ax2, ay2 = sa["coords"]
+        taps = set()
+        for sj, sb in enumerate(all_segments):
+            if si == sj:
+                continue
+            bx1, by1, bx2, by2 = sb["coords"]
+            for px, py in ((bx1, by1), (bx2, by2)):
+                if _point_on_ortho_segment(px, py, ax1, ay1, ax2, ay2):
+                    # Count taps from orthogonal segments
+                    if _seg_is_horizontal(sa) != _seg_is_horizontal(sb):
+                        taps.add((round(px, 1), round(py, 1)))
+        seg_branch_taps[si] = len(taps)
+
+    MAX_NON_BUS_WIRE_LEN = 260.0
+    for si, seg in enumerate(all_segments):
+        slen = _seg_len(seg)
+        if slen > MAX_NON_BUS_WIRE_LEN and seg_branch_taps[si] < 3:
+            sx1, sy1, sx2, sy2 = seg["coords"]
+            errors.append({
+                "code": "EXCESSIVE_WIRE_LENGTH",
+                "message": (
+                    f"Non-bus wire[{seg['wireIndex']}] segment ({sx1},{sy1})->({sx2},{sy2}) "
+                    f"is {slen:.0f} units long (> {MAX_NON_BUS_WIRE_LEN:.0f}). Move connected parts closer or tighten the rail height."
+                ),
+                "wireIndex": seg["wireIndex"],
+                "length": round(slen, 1),
+            })
+
+    # Single-element 2-pin branch centering & excessive leg check
+    flag_pts = {(round(float(f["x"]), 1), round(float(f["y"]), 1)) for f in resolved_flags}
+    for comp in comp_list:
+        pins = comp.get("pins") or []
+        if len(pins) != 2:
+            continue
+        p1, p2 = pins[0], pins[1]
+        is_vert = abs(p1["x"] - p2["x"]) <= 1.0 and abs(p1["y"] - p2["y"]) > 1.0
+        is_horiz = abs(p1["y"] - p2["y"]) <= 1.0 and abs(p1["x"] - p2["x"]) > 1.0
+        if not (is_vert or is_horiz):
+            continue
+
+        def _measure_axial_leg(px: float, py: float, vertical: bool) -> Optional[Tuple[float, float, float]]:
+            """If pin connects to a single straight axial segment ending at a node/bus/flag, return (len, end_x, end_y)."""
+            attached = []
+            for seg in all_segments:
+                sx1, sy1, sx2, sy2 = seg["coords"]
+                at_start = math.hypot(sx1 - px, sy1 - py) <= 1.0
+                at_end = math.hypot(sx2 - px, sy2 - py) <= 1.0
+                if at_start or at_end:
+                    ex, ey = (sx2, sy2) if at_start else (sx1, sy1)
+                    attached.append((seg, ex, ey))
+            if len(attached) != 1:
+                return None
+            seg, ex, ey = attached[0]
+            if vertical and not _seg_is_vertical(seg):
+                return None
+            if (not vertical) and not _seg_is_horizontal(seg):
+                return None
+            # Check endpoint terminates at a rail/T-junction, netFlag, or another pin (not a floating stub)
+            end_key = (round(ex, 1), round(ey, 1))
+            hits_other = end_key in flag_pts
+            if not hits_other:
+                for other_seg in all_segments:
+                    if other_seg is seg:
+                        continue
+                    ox1, oy1, ox2, oy2 = other_seg["coords"]
+                    if _point_on_ortho_segment(ex, ey, ox1, oy1, ox2, oy2):
+                        hits_other = True
+                        break
+            if not hits_other:
+                return None
+            return (_seg_len(seg), ex, ey)
+
+        leg1 = _measure_axial_leg(p1["x"], p1["y"], is_vert)
+        leg2 = _measure_axial_leg(p2["x"], p2["y"], is_vert)
+        if leg1 is None or leg2 is None:
+            continue
+        l1, e1x, e1y = leg1
+        l2, e2x, e2y = leg2
+        l_sum = l1 + l2
+        if max(l1, l2) > 160.0:
+            errors.append({
+                "code": "EXCESSIVE_WIRE_LENGTH",
+                "message": (
+                    f"Single-component branch '{comp['ref']}' ({comp['designator']}) has an overly long lead "
+                    f"(legs={l1:.0f}, {l2:.0f} > 160). Pull the power/GND rail closer to '{comp['ref']}'."
+                ),
+                "ref": comp["ref"],
+                "leg1": round(l1, 1),
+                "leg2": round(l2, 1),
+            })
+        if l_sum >= 80.0 and abs(l1 - l2) / l_sum > 0.35:
+            mid_x = (e1x + e2x) / 2.0
+            mid_y = (e1y + e2y) / 2.0
+            cur_x = (p1["x"] + p2["x"]) / 2.0
+            cur_y = (p1["y"] + p2["y"]) / 2.0
+            shift_hint = (
+                f"shift Y by {round(mid_y - cur_y, 1):+.0f}"
+                if is_vert
+                else f"shift X by {round(mid_x - cur_x, 1):+.0f}"
+            )
+            errors.append({
+                "code": "UNBALANCED_SINGLE_ELEMENT_BRANCH",
+                "message": (
+                    f"Single-component branch '{comp['ref']}' ({comp['designator']}) is off-center "
+                    f"(leg1={l1:.0f}, leg2={l2:.0f}, imbalance={abs(l1 - l2) / l_sum * 100:.0f}% > 35%). "
+                    f"Center '{comp['ref']}' between its two branch nodes ({shift_hint})."
+                ),
+                "ref": comp["ref"],
+                "leg1": round(l1, 1),
+                "leg2": round(l2, 1),
+            })
+
+    # Space utilization & oversized-sheet detection when blocks are used
     if resolved_blocks:
         usable_area = sheet_usable_area(sheet_profile)
         blocks_area = sum(
@@ -1265,6 +1444,31 @@ def lint_schematic_spec(
                 "coverageRatio": round(ratio, 3),
                 "sheetSize": sheet_size,
             })
+
+        # In auto mode, warn if actual compact circuit fits comfortably in a smaller standard sheet
+        if sheet_info["mode"] == "auto" and comp_list and sheet_size != "A4":
+            c_boxes = [c["fullBBox"] or c["bodyBBox"] for c in comp_list if (c["fullBBox"] or c["bodyBBox"])]
+            if c_boxes:
+                c_min_x = min(b["minX"] for b in c_boxes)
+                c_max_x = max(b["maxX"] for b in c_boxes)
+                c_min_y = min(b["minY"] for b in c_boxes)
+                c_max_y = max(b["maxY"] for b in c_boxes)
+                comp_area_sum = sum(
+                    max(0.0, b["maxX"] - b["minX"]) * max(0.0, b["maxY"] - b["minY"])
+                    for b in c_boxes
+                )
+                compact_sheet = smallest_sheet_for_extent(c_max_x - c_min_x, c_max_y - c_min_y, pad=120.0)
+                if SHEET_ORDER.index(compact_sheet) < SHEET_ORDER.index(sheet_size):
+                    warnings.append({
+                        "code": "OVERSIZED_SHEET_FOR_LAYOUT",
+                        "message": (
+                            f"Auto-matched {sheet_size} due to large block frames, but actual components "
+                            f"(span {c_max_x - c_min_x:.0f}x{c_max_y - c_min_y:.0f}, symbol area {comp_area_sum:.0f}) "
+                            f"fit inside smaller sheet {compact_sheet}. Layout compactly first, fit {compact_sheet}, then adjust block frames."
+                        ),
+                        "currentSheet": sheet_size,
+                        "suggestedSheet": compact_sheet,
+                    })
 
     ok = len(errors) == 0
     strict_ok = ok and len(warnings) == 0
