@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -26,7 +27,12 @@ from sch_drc_audit import run_drc_and_netlist_audit
 from sch_lint_forward import lint_schematic_spec
 from sch_ops import apply_block_frames_and_texts, apply_schematic_ops, ensure_schematic_identity
 from sch_pipeline import _build_ops_from_spec
-from sch_save_verify import PNG_MAGIC, native_save_and_persist, verify_post_save_consistency
+from sch_save_verify import (
+    PNG_MAGIC,
+    export_post_save_screenshot,
+    native_save_and_persist,
+    verify_post_save_consistency,
+)
 
 
 def capture_block_screenshots(
@@ -273,6 +279,7 @@ def patch_single_block(
     close_after: bool = False,
     headless: bool = False,
     sheet: Optional[str] = None,
+    refresh_full_png: bool = True,
 ) -> Dict[str, Any]:
     """
     Pulse 3 Surgical Patch:
@@ -321,8 +328,29 @@ def patch_single_block(
         shots = capture_block_screenshots(
             client, sid, identity, blocks, out_dir, block_ids=[block_id], pad=12.0, width=1400
         )
+        block_shot = shots[0]
+        synced_blocks_copy: Optional[str] = None
+        if out_dir.name.lower() != "blocks":
+            blocks_subdir = out_dir / "blocks"
+            if blocks_subdir.is_dir():
+                src_png = Path(block_shot["path"])
+                dst_png = blocks_subdir / src_png.name
+                shutil.copy2(src_png, dst_png)
+                synced_blocks_copy = dst_png.as_posix()
+
+        full_shot: Optional[Dict[str, Any]] = None
+        if refresh_full_png:
+            full_dir = out_dir.parent if out_dir.name.lower() == "blocks" else out_dir
+            full_png_path = full_dir / f"{spec_path.stem}_post_save.png"
+            full_shot = export_post_save_screenshot(
+                client=client,
+                session_id=sid,
+                identity=identity,
+                output_path=full_png_path,
+            )
+
         return {
-            "ok": bool(save_res["ok"] and verify_res["ok"] and audit_res["ok"]),
+            "ok": bool(save_res["ok"] and verify_res["ok"] and audit_res["ok"] and (full_shot["ok"] if full_shot else True)),
             "patchedBlock": block_id,
             "cleared": cleared,
             "written": written["counts"],
@@ -330,7 +358,9 @@ def patch_single_block(
             "nativeSave": {"ok": save_res["ok"], "saved": save_res["saveResult"]["saved"]},
             "postSaveConsistency": {"ok": verify_res["ok"], "counts": verify_res["counts"], "issues": verify_res["issues"]},
             "l2ReverseAuditAndDrc": audit_res,
-            "blockScreenshot": shots[0],
+            "blockScreenshot": block_shot,
+            "syncedBlocksScreenshot": synced_blocks_copy,
+            "refreshedFullScreenshot": full_shot,
         }
 
     with client.session(
@@ -367,6 +397,7 @@ def main() -> int:
     p_patch.add_argument("--out", required=True, help="Output directory for post-patch block PNG")
     p_patch.add_argument("--sheet", default=None, help="Optional sheet size override (auto|A4|A3|A2|A1)")
     p_patch.add_argument("--strict", action="store_true", help="Strict lint & DRC mode")
+    p_patch.add_argument("--no-full-png", action="store_true", help="Skip refreshing full schematic *_post_save.png after patch")
     p_patch.add_argument("--headless", action="store_true", help="Run headless if a new session must be opened")
     p_patch.add_argument("--close-after", action="store_true", help="Close session if opened by this script")
 
@@ -387,6 +418,7 @@ def main() -> int:
             close_after=close_after,
             headless=headless,
             sheet=args.sheet,
+            refresh_full_png=not args.no_full_png,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if res.get("ok"):

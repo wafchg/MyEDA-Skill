@@ -21,6 +21,7 @@ SHEET_PROFILES: Dict[str, Dict[str, Any]] = {
     "A4": {
         "size": "A4",
         "symbolName": "Drawing-Symbol_A4",
+        "deviceUuid": "bc676184ec9748d7b372ad543982403a",
         "symbolUuid": "dae013dc9fb24993ad62a51f9f80d9cd",
         "libraryUuid": SYSTEM_LIBRARY_UUID,
         "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 1150.0, "maxY": 805.0},
@@ -29,6 +30,7 @@ SHEET_PROFILES: Dict[str, Dict[str, Any]] = {
     "A3": {
         "size": "A3",
         "symbolName": "Drawing-Symbol_A3",
+        "deviceUuid": "0c5d0e47f9f04f14b0906112873b8a58",
         "symbolUuid": "b3ee1e6e9a054ea393eb4634fec943c6",
         "libraryUuid": SYSTEM_LIBRARY_UUID,
         "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 1635.0, "maxY": 1150.0},
@@ -37,6 +39,7 @@ SHEET_PROFILES: Dict[str, Dict[str, Any]] = {
     "A2": {
         "size": "A2",
         "symbolName": "Drawing-Symbol_A2",
+        "deviceUuid": "6fd7efafc49e4f3896f12123eeccfba2",
         "symbolUuid": "6607beade7374abd9cbe7b1cb1f95d13",
         "libraryUuid": SYSTEM_LIBRARY_UUID,
         "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 2320.0, "maxY": 1635.0},
@@ -45,6 +48,7 @@ SHEET_PROFILES: Dict[str, Dict[str, Any]] = {
     "A1": {
         "size": "A1",
         "symbolName": "Drawing-Symbol_A1",
+        "deviceUuid": "510b08ce35694f9b887aceb56517bf87",
         "symbolUuid": "c36c7d7e1cdb40a6a806f30913eeeeb2",
         "libraryUuid": SYSTEM_LIBRARY_UUID,
         "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 3285.0, "maxY": 2320.0},
@@ -109,15 +113,23 @@ def recommend_sheet_from_truth(
 
     comps = spec.get("components") or []
     parts = truth_cache.get("parts") or {}
+    parts_lower = {str(k).lower(): v for k, v in parts.items()}
     comp_count = len(comps)
     total_pins = 0
     total_symbol_area = 0.0
 
     for c in comps:
-        lcsc = str(c.get("lcsc") or "").strip().upper()
-        kw = str(c.get("keyword") or "").strip()
-        pkey = f"lcsc:{lcsc}" if lcsc else f"kw:{kw}"
-        entry = parts.get(pkey) or {}
+        if c.get("partKey"):
+            pkey = str(c["partKey"])
+        else:
+            lcsc = str(c.get("lcsc") or "").strip().upper()
+            sub = str(c.get("subPartName") or "").strip()
+            if lcsc:
+                pkey = f"LCSC:{lcsc}" + (f":{sub}" if sub else "")
+            else:
+                kw = str(c.get("keyword") or c.get("name") or "").strip()
+                pkey = f"KW:{kw}" + (f":{sub}" if sub else "")
+        entry = parts.get(pkey) or parts_lower.get(pkey.lower()) or {}
         geom = entry.get("geometry") or {}
         pins = geom.get("pins") or []
         total_pins += len(pins)

@@ -596,7 +596,7 @@ def ensure_sheet_frame(
     session_id: str,
     identity: Dict[str, Any],
     sheet_profile: Dict[str, Any],
-    timeout_ms: int = 60000,
+    timeout_ms: int = 120000,
 ) -> Dict[str, Any]:
     """
     Ensure the active schematic page uses the target JLCEDA official Drawing-Symbol_* sheet frame
@@ -611,26 +611,35 @@ def ensure_sheet_frame(
     await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 });
 
     const targetName = String(sheetProfile.symbolName || '');
-    const targetUuid = String(sheetProfile.symbolUuid || '');
+    const targetDeviceUuid = String(sheetProfile.deviceUuid || '');
+    const targetSymbolUuid = String(sheetProfile.symbolUuid || '');
+    const targetUuid = targetDeviceUuid || targetSymbolUuid;
     const targetLibUuid = String(sheetProfile.libraryUuid || '');
 
     const allComps = (await eda.sch_PrimitiveComponent.getAll()) || [];
     const existingSheets = [];
     for (const c of allComps) {
       const ctype = String((c.getState_ComponentType && c.getState_ComponentType()) || '').toLowerCase();
-      const cname = String((c.getState_Name && c.getState_Name()) || '');
+      const symObj = (c.getState_Symbol && c.getState_Symbol()) || null;
+      const cname = String((c.getState_Name && c.getState_Name()) || (symObj && symObj.name) || '');
+      const cSymUuid = String((symObj && symObj.uuid) || '');
       const pid = c.getState_PrimitiveId ? c.getState_PrimitiveId() : null;
       if (ctype === 'sheet' || /^Drawing-Symbol_/i.test(cname)) {
         existingSheets.push({
           primitiveId: pid,
           name: cname,
+          symbolUuid: cSymUuid,
           x: c.getState_X ? Number(c.getState_X()) : 0,
           y: c.getState_Y ? Number(c.getState_Y()) : 0,
         });
       }
     }
 
-    if (existingSheets.length === 1 && existingSheets[0].name === targetName) {
+    if (
+      existingSheets.length === 1 &&
+      (existingSheets[0].name === targetName ||
+        (targetSymbolUuid && existingSheets[0].symbolUuid === targetSymbolUuid))
+    ) {
       return {
         ok: true,
         action: 'kept',
@@ -666,6 +675,7 @@ def ensure_sheet_frame(
       action: 'replaced',
       sheetSize: sheetProfile.size,
       symbolName: targetName,
+      deviceUuid: targetDeviceUuid || null,
       removedIds: oldIds,
       primitiveId: created.getState_PrimitiveId ? created.getState_PrimitiveId() : null,
       origin: { x: originX, y: originY },
