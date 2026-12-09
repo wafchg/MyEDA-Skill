@@ -34,6 +34,12 @@ ERROR（硬阻断，只要 >0 即禁止写盘）：
   - WIRE_CROSSES_COMPONENT_BODY 导线直接穿过器件本体内部（bodyBBox）
   - OFF_GRID_COORDINATE      坐标未对齐标准 5 单位（50mil）栅格
   - SINGLE_ENDED_NET         非电源单端网络未在 externalNets 中声明（高概率拼写错误/悬空断路）
+  - COMPONENT_TEXT_OVERLAPS_COMPONENT 器件位号/型号文字压到其它器件符号/引脚
+  - COMPONENT_TEXT_OVERLAPS_TEXT 两个器件位号/型号文字互相重叠
+  - UNBALANCED_SINGLE_ELEMENT_BRANCH 单电阻/单电容/单二极管直连支路偏在一头未居中
+  - EXCESSIVE_WIRE_LENGTH    非主母线单段导线或单器件引腿过长
+  - DETACHED_DECOUPLING_CAP  多引脚芯片模块的去耦/滤波电容脱离芯片电源引脚节点（独立电容岛或距芯片 > 140）
+  - BLOCK_CONTENT_OFF_CENTER 模块内电路整体在有效方框内部偏移过大（留白 ≥ 80 且偏移 > 16%），未居中对齐
 
 WARNING（提示；传 --strict 时升级为阻断）：
   - TIGHT_COMPONENT_CLEARANCE 器件本体间距小于最小安全裕量
@@ -51,6 +57,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1135,6 +1142,7 @@ def lint_schematic_spec(
                 "bbox": title_bbox,
             })
 
+        note_bboxes: List[Dict[str, float]] = []
         for n_idx, note in enumerate(blk.get("notes") or []):
             ntext = str(note.get("text") or "").strip()
             if not ntext:
@@ -1144,6 +1152,7 @@ def lint_schematic_spec(
             nsize = float(note.get("fontSize", 11.0))
             nalign = int(note.get("alignMode", 1))
             nbbox = estimate_text_bbox(ntext, nx, ny, font_size=nsize, align_mode=nalign)
+            note_bboxes.append(nbbox)
             all_block_texts.append({
                 "blockId": bid,
                 "kind": f"note[{n_idx}]",
@@ -1159,6 +1168,7 @@ def lint_schematic_spec(
             "bbox": bbox,
             "members": [str(m) for m in (blk.get("members") or [])],
             "titleBBox": title_bbox,
+            "noteBBoxes": note_bboxes,
         })
 
     # Block-to-block overlap & duplicate block check
@@ -1427,6 +1437,271 @@ def lint_schematic_spec(
                 "ref": comp["ref"],
                 "leg1": round(l1, 1),
                 "leg2": round(l2, 1),
+            })
+
+    # 7. Hard Gate: Decoupling/filter capacitors must attach directly beside IC power pins (<= 140 units)
+    _GND_NAMES = {"GND", "AGND", "PGND", "DGND", "VSS", "AVSS", "DVSS", "GND_ISO", "PE"}
+    _NON_IC_PREFIXES = {"J", "JP", "P", "H", "CN", "CON", "SW", "KEY", "BTN", "TP", "MH", "FID", "LED", "D", "R", "RN", "RP", "C", "EC", "L"}
+
+    def _island_nets(isl: Dict[str, List[Any]]) -> List[str]:
+        nets: List[str] = []
+        for f in isl["flags"]:
+            if f.get("net"):
+                nets.append(str(f["net"]).strip())
+        for lb in isl["labels"]:
+            if lb.get("net"):
+                nets.append(str(lb["net"]).strip())
+        for wn in isl["wireNets"]:
+            if wn.get("net"):
+                nets.append(str(wn["net"]).strip())
+        return nets
+
+    def _is_gnd_island(isl: Dict[str, List[Any]]) -> Optional[str]:
+        for f in isl["flags"]:
+            if f["type"].lower() in {"ground", "analogground", "protectground"}:
+                return f["net"] or "GND"
+        for n in _island_nets(isl):
+            if n.upper() in _GND_NAMES:
+                return n
+        return None
+
+    def _is_power_island(isl: Dict[str, List[Any]]) -> Optional[str]:
+        if _is_gnd_island(isl) is not None:
+            return None
+        for f in isl["flags"]:
+            if f["type"].lower() == "power" and f.get("net"):
+                return f["net"]
+        for n in _island_nets(isl):
+            nu = n.upper()
+            if nu.startswith(("VCC", "VDD", "AVDD", "DVDD", "VDDIO", "VBUS", "VIN", "VOUT", "VBAT", "VSYS", "+")):
+                return n
+            if re.match(r"^(?:\d+(?:\.\d+)?V\d*|V\d+(?:\.\d+)?)$", nu) or "_3V3" in nu or "_5V" in nu:
+                return n
+        return None
+
+    def _is_ic_comp(comp: Dict[str, Any]) -> bool:
+        if len(comp.get("pins") or []) < 4:
+            return False
+        des_u = str(comp.get("designator") or "").strip().upper()
+        if not des_u:
+            return True
+        m = re.match(r"^([A-Z]+)", des_u)
+        return (m.group(1) not in _NON_IC_PREFIXES) if m else True
+
+    def _is_cap_comp(comp: Dict[str, Any]) -> bool:
+        if len(comp.get("pins") or []) != 2:
+            return False
+        des_u = str(comp.get("designator") or "").strip().upper()
+        if des_u:
+            return bool(re.match(r"^(?:E?C)(?:\d+|_|$)", des_u))
+        ref_l = str(comp.get("ref") or "").strip().lower()
+        dev_name = str((comp.get("device") or {}).get("name") or "").lower()
+        return bool(re.match(r"^c\d+", ref_l) or "cap" in dev_name or "电容" in dev_name)
+
+    def _pin_island_id(px: float, py: float) -> Optional[int]:
+        for s_i, seg in enumerate(all_segments):
+            if _point_on_ortho_segment(px, py, *seg["coords"])[0]:
+                return uf_find(seg_offset + s_i)
+        for f_i, fl in enumerate(resolved_flags):
+            if abs(px - fl["x"]) < EPS and abs(py - fl["y"]) < EPS:
+                return uf_find(flag_offset + f_i)
+        for l_i, lb in enumerate(resolved_labels):
+            if abs(px - lb["x"]) < EPS and abs(py - lb["y"]) < EPS:
+                return uf_find(label_offset + l_i)
+        return None
+
+    decoupling_groups: List[Tuple[Optional[str], List[Dict[str, Any]]]] = []
+    if resolved_blocks:
+        for blk in resolved_blocks:
+            members = [resolved_comps[m] for m in blk["members"] if m in resolved_comps]
+            decoupling_groups.append((blk["id"], members))
+    else:
+        decoupling_groups.append((None, comp_list))
+
+    MAX_DECOUPLING_CAP_DIST = 140.0
+    for grp_id, grp_members in decoupling_groups:
+        ics = [c for c in grp_members if _is_ic_comp(c)]
+        if not ics:
+            continue
+        ic_island_map: Dict[str, set[int]] = {}
+        ic_power_nets_map: Dict[str, set[str]] = {}
+        for ic in ics:
+            ic_isls: set[int] = set()
+            ic_pnets: set[str] = set()
+            for pin in ic.get("pins") or []:
+                rid = _pin_island_id(pin["x"], pin["y"])
+                if rid is not None:
+                    ic_isls.add(rid)
+                    isl_obj = islands.get(rid)
+                    if isl_obj:
+                        pnet = _is_power_island(isl_obj)
+                        if pnet:
+                            ic_pnets.add(pnet.upper())
+            ic_island_map[ic["ref"]] = ic_isls
+            ic_power_nets_map[ic["ref"]] = ic_pnets
+
+        for cap in grp_members:
+            if not _is_cap_comp(cap):
+                continue
+            pins = cap.get("pins") or []
+            r0 = _pin_island_id(pins[0]["x"], pins[0]["y"])
+            r1 = _pin_island_id(pins[1]["x"], pins[1]["y"])
+            if r0 is None or r1 is None or r0 == r1:
+                continue
+            isl0, isl1 = islands.get(r0), islands.get(r1)
+            if not isl0 or not isl1:
+                continue
+            p0, g1 = _is_power_island(isl0), _is_gnd_island(isl1)
+            p1, g0 = _is_power_island(isl1), _is_gnd_island(isl0)
+            if p0 and g1:
+                p_isl_id, p_net = r0, p0
+            elif p1 and g0:
+                p_isl_id, p_net = r1, p1
+            else:
+                continue
+
+            cap_box = cap.get("bodyBBox") or cap.get("fullBBox")
+            if not cap_box:
+                continue
+            wired_ics = [ic for ic in ics if p_isl_id in ic_island_map[ic["ref"]]]
+            if wired_ics:
+                best_ic = min(
+                    wired_ics,
+                    key=lambda ic: _bbox_distance(cap_box, ic.get("bodyBBox") or ic.get("fullBBox") or cap_box),
+                )
+                ic_box = best_ic.get("bodyBBox") or best_ic.get("fullBBox")
+                dist = _bbox_distance(cap_box, ic_box) if ic_box else 0.0
+                if dist > MAX_DECOUPLING_CAP_DIST:
+                    errors.append({
+                        "code": "DETACHED_DECOUPLING_CAP",
+                        "message": (
+                            f"Decoupling/filter capacitor '{cap['ref']}' ({cap['designator']}) on '{p_net}' "
+                            f"is {dist:.0f} units away from IC '{best_ic['ref']}' ({best_ic['designator']}) "
+                            f"(> {MAX_DECOUPLING_CAP_DIST:.0f}). Move '{cap['ref']}' directly beside the IC power pin."
+                        ),
+                        "ref": cap["ref"],
+                        "icRef": best_ic["ref"],
+                        "net": p_net,
+                        "distance": round(dist, 1),
+                        **({"blockId": grp_id} if grp_id else {}),
+                    })
+            else:
+                same_rail_ics = [ic for ic in ics if p_net.upper() in ic_power_nets_map[ic["ref"]]]
+                if same_rail_ics:
+                    best_ic = min(
+                        same_rail_ics,
+                        key=lambda ic: _bbox_distance(cap_box, ic.get("bodyBBox") or ic.get("fullBBox") or cap_box),
+                    )
+                    errors.append({
+                        "code": "DETACHED_DECOUPLING_CAP",
+                        "message": (
+                            f"Decoupling/filter capacitor '{cap['ref']}' ({cap['designator']}) on '{p_net}' "
+                            f"forms a detached capacitor island instead of wiring directly onto IC "
+                            f"'{best_ic['ref']}' ({best_ic['designator']}) power pin node! "
+                            f"Connect it directly by wire to '{best_ic['ref']}' power pin within {MAX_DECOUPLING_CAP_DIST:.0f} units."
+                        ),
+                        "ref": cap["ref"],
+                        "icRef": best_ic["ref"],
+                        "net": p_net,
+                        **({"blockId": grp_id} if grp_id else {}),
+                    })
+
+    # 8. Hard Gate: Module circuit content must be reasonably centered inside its block frame
+    for blk in resolved_blocks:
+        bb = blk["bbox"]
+        eff_min_x = bb["minX"] + block_margin
+        eff_max_x = bb["maxX"] - block_margin
+        eff_min_y = bb["minY"] + block_margin
+        eff_max_y = bb["maxY"] - block_margin
+        if blk.get("titleBBox"):
+            eff_min_y = max(eff_min_y, blk["titleBBox"]["maxY"] + 6.0)
+        blk_mid_y = (bb["minY"] + bb["maxY"]) / 2.0
+        for nb in blk.get("noteBBoxes") or []:
+            nb_mid_y = (nb["minY"] + nb["maxY"]) / 2.0
+            if nb_mid_y >= blk_mid_y:
+                eff_max_y = min(eff_max_y, nb["minY"] - 6.0)
+            else:
+                eff_min_y = max(eff_min_y, nb["maxY"] + 6.0)
+        eff_w = eff_max_x - eff_min_x
+        eff_h = eff_max_y - eff_min_y
+        if eff_w <= 20.0 or eff_h <= 20.0:
+            continue
+
+        content_boxes: List[Dict[str, float]] = []
+        for mref in blk["members"]:
+            comp = resolved_comps.get(mref)
+            if not comp:
+                continue
+            cbox = comp.get("fullBBox") or comp.get("bodyBBox")
+            if cbox:
+                content_boxes.append(cbox)
+            for tb in comp.get("textBoxes") or []:
+                content_boxes.append(tb["bbox"])
+
+        for seg in all_segments:
+            x1, y1, x2, y2 = seg["coords"]
+            mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            if bb["minX"] <= mx <= bb["maxX"] and bb["minY"] <= my <= bb["maxY"]:
+                content_boxes.append({
+                    "minX": min(x1, x2),
+                    "maxX": max(x1, x2),
+                    "minY": min(y1, y2),
+                    "maxY": max(y1, y2),
+                })
+
+        for fl in resolved_flags:
+            if bb["minX"] <= fl["x"] <= bb["maxX"] and bb["minY"] <= fl["y"] <= bb["maxY"]:
+                fb = fl["bbox"]
+                content_boxes.append({
+                    "minX": min(fb["minX"], fl["x"]),
+                    "maxX": max(fb["maxX"], fl["x"]),
+                    "minY": min(fb["minY"], fl["y"]),
+                    "maxY": max(fb["maxY"], fl["y"]),
+                })
+
+        for lb in resolved_labels:
+            if bb["minX"] <= lb["x"] <= bb["maxX"] and bb["minY"] <= lb["y"] <= bb["maxY"]:
+                lbb = lb["bbox"]
+                content_boxes.append({
+                    "minX": min(lbb["minX"], lb["x"]),
+                    "maxX": max(lbb["maxX"], lb["x"]),
+                    "minY": min(lbb["minY"], lb["y"]),
+                    "maxY": max(lbb["maxY"], lb["y"]),
+                })
+
+        if not content_boxes:
+            continue
+
+        c_min_x = min(b["minX"] for b in content_boxes)
+        c_max_x = max(b["maxX"] for b in content_boxes)
+        c_min_y = min(b["minY"] for b in content_boxes)
+        c_max_y = max(b["maxY"] for b in content_boxes)
+        slack_x = eff_w - (c_max_x - c_min_x)
+        slack_y = eff_h - (c_max_y - c_min_y)
+        eff_cx = (eff_min_x + eff_max_x) / 2.0
+        eff_cy = (eff_min_y + eff_max_y) / 2.0
+        c_cx = (c_min_x + c_max_x) / 2.0
+        c_cy = (c_min_y + c_max_y) / 2.0
+        ratio_x = abs(c_cx - eff_cx) / eff_w
+        ratio_y = abs(c_cy - eff_cy) / eff_h
+
+        off_x = slack_x >= 80.0 and ratio_x > 0.16
+        off_y = slack_y >= 80.0 and ratio_y > 0.16
+        if off_x or off_y:
+            shift_dx = round((eff_cx - c_cx) / 5.0) * 5.0 if slack_x >= 20.0 else 0.0
+            shift_dy = round((eff_cy - c_cy) / 5.0) * 5.0 if slack_y >= 20.0 else 0.0
+            errors.append({
+                "code": "BLOCK_CONTENT_OFF_CENTER",
+                "message": (
+                    f"Circuit inside block '{blk['id']}' ({blk['title']}) is off-center "
+                    f"(offsetX={ratio_x * 100:.0f}%, offsetY={ratio_y * 100:.0f}%, > 16% limit with "
+                    f"slack={slack_x:.0f}x{slack_y:.0f}). Translate all block members/wires/flags/labels "
+                    f"by (dx={shift_dx:+.0f}, dy={shift_dy:+.0f}) on the 5-unit grid to center cleanly."
+                ),
+                "blockId": blk["id"],
+                "offsetXRatio": round(ratio_x, 3),
+                "offsetYRatio": round(ratio_y, 3),
+                "suggestedShift": {"dx": shift_dx, "dy": shift_dy},
             })
 
     # Space utilization & oversized-sheet detection when blocks are used

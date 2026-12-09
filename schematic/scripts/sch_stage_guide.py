@@ -48,6 +48,14 @@ ERROR_HINTS: Dict[str, Dict[str, str]] = {
         "stage": "wiring",
         "hint": "存在无意义的超长走线或超长引腿（>260 / >160）！请拉近关联器件或将公共电源/地母线向器件收紧。",
     },
+    "DETACHED_DECOUPLING_CAP": {
+        "stage": "planning",
+        "hint": "去耦/滤波电容脱离了芯片电源引脚！严禁另起一排“独立电容岛”，必须直接通过导线挂在该芯片电源引脚节点上，且距芯片外框 ≤ 140 单位。",
+    },
+    "BLOCK_CONTENT_OFF_CENTER": {
+        "stage": "planning",
+        "hint": "模块内部电路偏在一侧未居中！请按报错给出的 5 栅格平移量 (dx, dy) 将该框内全部器件、导线、网符和网标整体平移至有效内部中心。",
+    },
     "OVERSIZED_SHEET_FOR_LAYOUT": {
         "stage": "planning",
         "hint": "当前图纸偏大、留白过多！请先按紧凑原则排好模块，收缩至更小的标准纸张（如 A3），再微调方框满铺。",
