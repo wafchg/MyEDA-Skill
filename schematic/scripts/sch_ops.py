@@ -451,19 +451,21 @@ def apply_block_frames_and_texts(
     session_id: str,
     identity: Dict[str, Any],
     blocks: List[Dict[str, Any]],
+    sheet_notes: Optional[List[Dict[str, Any]]] = None,
     timeout_ms: int = 90000,
 ) -> Dict[str, Any]:
     """
     Draw crisp black module block frames (SCH_PrimitiveRectangle.create),
-    bottom-right black module titles (RIGHT_BOTTOM align=9), and optional red notes (#FF0000)
+    bottom-right black module titles (RIGHT_BOTTOM align=9), and global lower-left sheetNotes
     via SCH_PrimitiveText.create.
     Must be called before native_save_and_persist() so frames & texts are saved together.
     """
-    if not blocks:
+    sheet_notes = sheet_notes or []
+    if not blocks and not sheet_notes:
         return {"rectCount": 0, "textCount": 0, "rects": [], "texts": []}
 
     js = """
-    const { identity, blocks } = __CLI__.args;
+    const { identity, blocks, sheetNotes } = __CLI__.args;
     const tabId = await eda.dmt_EditorControl.openDocument(identity.pageUuid);
     if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000))) {
       throw new Error(`BLOCK_DRAW_PAGE_NOT_READY: pageUuid=${identity.pageUuid}`);
@@ -576,6 +578,43 @@ def apply_block_frames_and_texts(
       }
     }
 
+    // Global lower-left sheetNotes (beside title block)
+    for (let si = 0; si < (sheetNotes || []).length; si++) {
+      const sn = sheetNotes[si];
+      const stext = String(sn.text || '').trim();
+      if (!stext) continue;
+      const sx = Number(sn.x);
+      const sy = Number(sn.y);
+      const sSize = sn.fontSize !== undefined ? Number(sn.fontSize) : 11;
+      const sAlign = sn.alignMode !== undefined ? Number(sn.alignMode) : 1;
+      const sColor = sn.color || '#FF0000';
+      const sObj = await eda.sch_PrimitiveText.create(
+        sx,
+        sy,
+        stext,
+        0,
+        sColor,
+        null,
+        sSize,
+        false,
+        false,
+        false,
+        sAlign
+      );
+      if (!sObj) {
+        throw new Error(`SHEET_NOTE_CREATE_FAILED: index=${si}`);
+      }
+      texts.push({
+        blockId: '__sheetNotes__',
+        kind: `sheetNote[${si}]`,
+        primitiveId: sObj.getState_PrimitiveId(),
+        content: stext,
+        x: sx,
+        y: sy,
+        color: sColor
+      });
+    }
+
     return {
       rectCount: rects.length,
       textCount: texts.length,
@@ -586,7 +625,7 @@ def apply_block_frames_and_texts(
     return client.invoke_js(
         session_id,
         js,
-        args={"identity": identity, "blocks": blocks},
+        args={"identity": identity, "blocks": blocks, "sheetNotes": sheet_notes},
         timeout_ms=timeout_ms,
     )
 

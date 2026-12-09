@@ -68,7 +68,75 @@ def sheet_usable_area(profile: Dict[str, Any]) -> float:
 
 
 for _k, _p in SHEET_PROFILES.items():
+    _inner = _p["innerBBox"]
+    _tb = _p["titleBlockBBox"]
+    _p["notesAreaBBox"] = {
+        "minX": _inner["minX"],
+        "minY": _inner["minY"],
+        "maxX": round(_tb["minX"] - 10.0, 1),
+        "maxY": _tb["maxY"],
+    }
+    _p["mainBlocksAreaBBox"] = {
+        "minX": _inner["minX"],
+        "minY": round(_tb["maxY"] + 10.0, 1),
+        "maxX": _inner["maxX"],
+        "maxY": _inner["maxY"],
+    }
+    _p["mainBlocksArea"] = round(
+        (_p["mainBlocksAreaBBox"]["maxX"] - _p["mainBlocksAreaBBox"]["minX"])
+        * (_p["mainBlocksAreaBBox"]["maxY"] - _p["mainBlocksAreaBBox"]["minY"]),
+        1,
+    )
     _p["usableArea"] = round(sheet_usable_area(_p), 1)
+
+
+def resolve_sheet_notes(
+    spec: Dict[str, Any],
+    sheet_profile: Dict[str, Any],
+) -> list[Dict[str, Any]]:
+    """
+    Resolve spec['sheetNotes'] (list of strings or {text, x, y, color, fontSize, alignMode})
+    into concrete placed notes in the lower-left blank area beside the title block.
+    """
+    raw_notes = spec.get("sheetNotes") or []
+    if not raw_notes:
+        return []
+    nb = sheet_profile["notesAreaBBox"]
+    default_x = round((nb["minX"] + 10.0) / 5.0) * 5.0
+    start_y = round((nb["maxY"] - 15.0) / 5.0) * 5.0
+    line_step = 18.0
+    resolved: list[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_notes):
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            resolved.append({
+                "index": idx,
+                "text": text,
+                "x": default_x,
+                "y": round(start_y - len(resolved) * line_step, 1),
+                "fontSize": 11.0,
+                "color": "#FF0000",
+                "alignMode": 1,
+                "autoPlaced": True,
+            })
+        elif isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            auto_y = round(start_y - len(resolved) * line_step, 1)
+            resolved.append({
+                "index": idx,
+                "text": text,
+                "x": float(item["x"]) if item.get("x") is not None else default_x,
+                "y": float(item["y"]) if item.get("y") is not None else auto_y,
+                "fontSize": float(item.get("fontSize", 11.0)),
+                "color": str(item.get("color") or "#FF0000"),
+                "alignMode": int(item.get("alignMode", 1)),
+                "autoPlaced": item.get("x") is None or item.get("y") is None,
+            })
+    return resolved
 
 
 def normalize_sheet_request(sheet: Optional[str]) -> str:

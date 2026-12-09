@@ -43,12 +43,12 @@ description: >-
 6. **功能分块边框、右下角标注与防隐形叠字（L2 硬约束）**：
    - **先拆功能模块，再紧凑布局，再匹配最小合适图纸，最后微调方框满铺**：未指定纸张时默认 `auto`（先按紧凑原则排好各模块电路，按实际包络自动匹配能容纳的最小 **A4 / A3 / A2 / A1** 并于 Pulse 2 自动替换为对应官方图框，严禁为了撑满大纸而拉散器件或拉长导线；若用户指定 `sheetSize` / `--sheet` 则强制锁定该纸张）。在所选图纸内图框扣除右下角标题栏后的 L 型剩余区域内，用黑色细线无填充矩形（`blocks`）行列对齐铺满，**相邻方框间隙保持紧凑（建议 `8~12` 单位，即 80~120mil）**。
    - **单器件支路居中、去耦电容贴片与框内居中（硬约束）**：直连两节点/母线的单电阻/单电容/单二极管必须居中摆放（`UNBALANCED_SINGLE_ELEMENT_BRANCH`）；非主母线单段导线 ≤ 260、支路单边引腿 ≤ 160（`EXCESSIVE_WIRE_LENGTH`）；多引脚芯片（≥4 脚）的去耦/滤波电容必须直接通过导线挂在芯片电源引脚节点旁且距芯片 ≤ 140 单位，严禁另起“独立电容岛”（`DETACHED_DECOUPLING_CAP`）；模块内全部电路必须在有效方框中心居中整齐，偏移 > 16% 时自动拦截并给出 5 栅格平移量（`BLOCK_CONTENT_OFF_CENTER`）。
-   - **右下角黑字模块名 + 特殊说明红字注释**：每个方框内部右下角必须用黑色右对齐文字注明模块名称/功能；如有特殊说明，用红色字体（`#FF0000`）写注释。
+   - **右下角黑字模块名 + 左下角空白区统一设计说明（硬约束）**：每个方框内部**仅保留右下角黑色右对齐模块名（`title`）**，禁止在方框内塞入 `block.notes`（`BLOCK_INTERNAL_NOTES_DISALLOWED`）；保持标题栏左侧的**左下角空白区**不放电路方框，将各模块注意事项按需要统一写在顶层 `spec.sheetNotes` 中自动整齐排入该空白区。
    - **全文字真实碰撞体积（硬约束）**：不仅方框标题与红字注释有碰撞体积，**所有网络标签（`netLabel`）和器件位号/型号文字同样拥有真实碰撞体积**——任何器件的位号/型号文字严禁压到其它器件符号/引脚（`COMPONENT_TEXT_OVERLAPS_COMPONENT`）或其它器件文字（`COMPONENT_TEXT_OVERLAPS_TEXT`）；网络标签允许紧贴在自身宿主水平导线上方，但严禁撞入器件本体/引脚编号区（`NETLABEL_OVERLAPS_COMPONENT`）、严禁压到其它导线（`NETLABEL_OVERLAPS_WIRE`）、严禁网标互相重叠（`NETLABEL_OVERLAPS_TEXT`）；导线严禁穿过器件位号或型号文字区（`WIRE_OVERLAPS_COMPONENT_TEXT`）。
    - **双重防隐形叠层**：保存后必须反读画布全部矩形和文本，严禁出现“表面看是一个字/框、拖动发现多层重合叠加”的问题（`DUPLICATE_STACKED_TEXT_ON_CANVAS` / `DUPLICATE_STACKED_RECT_ON_CANVAS`）。
 7. **电气完整性、引脚扇出与栅格铁律（L2 硬约束）**：
    - **未接引脚必打绿叉 `×`**：每个器件的未用引脚必须在 `spec.noConnect` 中显式声明，由 `SCH_SourcePin.setNoConnect` 自动打上绿色 No-Connect 标记（`UNCONNECTED_PIN_WITHOUT_NC`）。
-   - **单片机/排针引脚扇出规范**：一律采用**紧凑短线（40~90 单位，严禁拉得过长 >120）+ 普通蓝色 `NetLabel`（贴于短线上方）**，禁止随意使用双向/单向端口符号（`NetPort`）。
+   - **单片机/排针引脚扇出规范**：一律采用**紧凑短线（40~90 单位，严禁拉得过长 >120）+ 普通蓝色 `NetLabel`（贴于短线上方）**，**同侧所有扇出末端与 `NetLabel` 必须严格对齐同一基准线（`UNALIGNED_PIN_FANOUT`）**，禁止随意使用双向/单向端口符号（`NetPort`）。
    - **电源朝上、地朝下 & 严禁异网电源短路**：`Power` 符号禁止倒立（`rotation!=180`），`Ground` 符号一律朝下（`rotation==0`）；严禁不同电源轨或电源与地同岛短接（`POWER_RAIL_SHORT`）。
    - **单端网络防拼写错误**：除电源/地及 `spec.externalNets` 显式声明的外引信号外，单端网络直接硬阻断（`SINGLE_ENDED_NET`）。
    - **栅格对齐 & 禁止导线穿器件体**：所有坐标对齐 5 单位（50mil）栅格（`OFF_GRID_COORDINATE`），严禁导线穿过任何器件本体内部（`WIRE_CROSSES_COMPONENT_BODY`）；器件位号/型号文字盒亦须留在所属方框安全区内（`COMPONENT_TEXT_OUTSIDE_BLOCK`）。

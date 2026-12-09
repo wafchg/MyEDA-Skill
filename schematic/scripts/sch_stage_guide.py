@@ -60,6 +60,18 @@ ERROR_HINTS: Dict[str, Dict[str, str]] = {
         "stage": "planning",
         "hint": "当前图纸偏大、留白过多！请先按紧凑原则排好模块，收缩至更小的标准纸张（如 A3），再微调方框满铺。",
     },
+    "UNALIGNED_PIN_FANOUT": {
+        "stage": "wiring",
+        "hint": "同一器件同侧的扇出短线长短不一！请按报错提示将该侧全部扇出末端和 NetLabel 对齐到同一 x（或 y）基准线。",
+    },
+    "BLOCK_INTERNAL_NOTES_DISALLOWED": {
+        "stage": "planning",
+        "hint": "模块方框内部只保留右下角黑字模块名！请删除 block.notes，把各模块注意点统一写进顶层 spec.sheetNotes（自动排在左下角空白区）。",
+    },
+    "SHEET_NOTE_OUT_OF_AREA": {
+        "stage": "planning",
+        "hint": "spec.sheetNotes 超出左下角空白区或撞到标题栏/上方方框，请缩短/精简说明文字并保持左下角留空。",
+    },
     "BLOCK_OUT_OF_SHEET": {
         "stage": "planning",
         "hint": "方框超出当前所选图纸（A4/A3/A2/A1）内框，请收缩至报告中 innerBBox 范围内，或在未锁定纸张时升级至更大标准纸张。",

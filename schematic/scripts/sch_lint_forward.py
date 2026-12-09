@@ -66,7 +66,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from sch_sheets import SHEET_ORDER, SHEET_PROFILES, resolve_sheet_for_spec, sheet_usable_area, smallest_sheet_for_extent
+from sch_sheets import (
+    SHEET_ORDER,
+    SHEET_PROFILES,
+    resolve_sheet_for_spec,
+    resolve_sheet_notes,
+    sheet_usable_area,
+    smallest_sheet_for_extent,
+)
 from sch_truth_pull import _part_cache_key
 
 EPS = 1e-6
@@ -1143,10 +1150,19 @@ def lint_schematic_spec(
             })
 
         note_bboxes: List[Dict[str, float]] = []
-        for n_idx, note in enumerate(blk.get("notes") or []):
+        raw_blk_notes = [n for n in (blk.get("notes") or []) if str((n or {}).get("text") or "").strip()]
+        if raw_blk_notes:
+            errors.append({
+                "code": "BLOCK_INTERNAL_NOTES_DISALLOWED",
+                "message": (
+                    f"Block '{bid}' ({title}) contains {len(raw_blk_notes)} internal note(s). "
+                    f"Keep only the bottom-right module title inside each block frame, and move all design notes "
+                    f"to top-level spec['sheetNotes'] (rendered cleanly in the lower-left blank area {sheet_profile['notesAreaBBox']})."
+                ),
+                "blockId": bid,
+            })
+        for n_idx, note in enumerate(raw_blk_notes):
             ntext = str(note.get("text") or "").strip()
-            if not ntext:
-                continue
             nx = float(note["x"])
             ny = float(note["y"])
             nsize = float(note.get("fontSize", 11.0))
@@ -1334,7 +1350,7 @@ def lint_schematic_spec(
                 continue
             bx1, by1, bx2, by2 = sb["coords"]
             for px, py in ((bx1, by1), (bx2, by2)):
-                if _point_on_ortho_segment(px, py, ax1, ay1, ax2, ay2):
+                if _point_on_ortho_segment(px, py, ax1, ay1, ax2, ay2)[0]:
                     # Count taps from orthogonal segments
                     if _seg_is_horizontal(sa) != _seg_is_horizontal(sb):
                         taps.add((round(px, 1), round(py, 1)))
@@ -1392,7 +1408,7 @@ def lint_schematic_spec(
                     if other_seg is seg:
                         continue
                     ox1, oy1, ox2, oy2 = other_seg["coords"]
-                    if _point_on_ortho_segment(ex, ey, ox1, oy1, ox2, oy2):
+                    if _point_on_ortho_segment(ex, ey, ox1, oy1, ox2, oy2)[0]:
                         hits_other = True
                         break
             if not hits_other:
@@ -1704,9 +1720,141 @@ def lint_schematic_spec(
                 "suggestedShift": {"dx": shift_dx, "dy": shift_dy},
             })
 
+    # 9. Hard Gate: Pin fanout alignment on each side of a multi-pin component (UNALIGNED_PIN_FANOUT)
+    for comp in comp_list:
+        pins = comp.get("pins") or []
+        if len(pins) < 3:
+            continue
+        cbox = comp.get("bodyBBox") or comp.get("fullBBox")
+        side_fanouts: Dict[str, List[Dict[str, Any]]] = {"left": [], "right": [], "top": [], "bottom": []}
+        for pin in pins:
+            px, py = float(pin["x"]), float(pin["y"])
+            # Find segments directly attached to this pin
+            attached = []
+            for seg in all_segments:
+                sx1, sy1, sx2, sy2 = seg["coords"]
+                at_s = math.hypot(sx1 - px, sy1 - py) <= 1.0
+                at_e = math.hypot(sx2 - px, sy2 - py) <= 1.0
+                if at_s or at_e:
+                    ex, ey = (sx2, sy2) if at_s else (sx1, sy1)
+                    attached.append((seg, ex, ey))
+            if len(attached) != 1:
+                continue
+            seg, ex, ey = attached[0]
+            dx_seg, dy_seg = ex - px, ey - py
+            if abs(dy_seg) <= 1.0 and abs(dx_seg) > 1.0:
+                side = "right" if dx_seg > 0 else "left"
+            elif abs(dx_seg) <= 1.0 and abs(dy_seg) > 1.0:
+                side = "top" if dy_seg > 0 else "bottom"
+            else:
+                continue
+
+            # Only treat as a pure fanout stub if the far end does NOT continue into another wire or another component pin
+            continues_wire = False
+            for other in all_segments:
+                if other is seg:
+                    continue
+                ox1, oy1, ox2, oy2 = other["coords"]
+                if _point_on_ortho_segment(ex, ey, ox1, oy1, ox2, oy2)[0]:
+                    continues_wire = True
+                    break
+            if continues_wire:
+                continue
+
+            # Must carry a NetLabel (or NetFlag) on this stub to be classified as a fanout stub
+            stub_labels = [
+                lb for lb in resolved_labels
+                if _point_on_ortho_segment(lb["x"], lb["y"], *seg["coords"])[0]
+                or math.hypot(lb["x"] - ex, lb["y"] - ey) <= 1.5
+            ]
+            if not stub_labels:
+                continue
+
+            end_axis = ex if side in ("left", "right") else ey
+            lbl_axis = stub_labels[0]["x"] if side in ("left", "right") else stub_labels[0]["y"]
+            side_fanouts[side].append({
+                "pin": pin["pinNumber"],
+                "pinName": pin.get("pinName", ""),
+                "endAxis": round(end_axis, 1),
+                "labelAxis": round(lbl_axis, 1),
+                "net": stub_labels[0]["net"],
+            })
+
+        for side, items in side_fanouts.items():
+            if len(items) < 2:
+                continue
+            end_vals = [it["endAxis"] for it in items]
+            lbl_vals = [it["labelAxis"] for it in items]
+            axis_name = "x" if side in ("left", "right") else "y"
+            end_spread = max(end_vals) - min(end_vals)
+            lbl_spread = max(lbl_vals) - min(lbl_vals)
+            if end_spread > 1.0 or lbl_spread > 1.0:
+                # Recommend aligning to the most frequent (mode) or median endpoint coordinate on 5-grid
+                counts: Dict[float, int] = {}
+                for v in end_vals:
+                    counts[v] = counts.get(v, 0) + 1
+                target_axis = max(counts.items(), key=lambda kv: (kv[1], -abs(kv[0])))[0]
+                target_axis = round(target_axis / 5.0) * 5.0
+                offenders = [
+                    f"pin {it['pin']}({it['net']}): end_{axis_name}={it['endAxis']}, label_{axis_name}={it['labelAxis']}"
+                    for it in items
+                    if abs(it["endAxis"] - target_axis) > 1.0 or abs(it["labelAxis"] - target_axis) > 1.0
+                ]
+                errors.append({
+                    "code": "UNALIGNED_PIN_FANOUT",
+                    "message": (
+                        f"Component '{comp['ref']}' ({comp['designator']}) {side}-side pin fanouts are not aligned "
+                        f"(end_{axis_name} spread={end_spread:.0f}, label_{axis_name} spread={lbl_spread:.0f}). "
+                        f"Align all {side}-side fanout wire endpoints & NetLabels to {axis_name}={target_axis:.0f}. "
+                        f"Mismatched: {'; '.join(offenders[:6])}."
+                    ),
+                    "ref": comp["ref"],
+                    "side": side,
+                    "targetAxis": target_axis,
+                })
+
+    # 10. Validate global lower-left sheetNotes (must stay inside notesAreaBBox and not collide with blocks/title block)
+    resolved_sheet_notes = resolve_sheet_notes(spec, sheet_profile)
+    notes_area = sheet_profile["notesAreaBBox"]
+    sheet_note_boxes: List[Dict[str, Any]] = []
+    for sn in resolved_sheet_notes:
+        snb = estimate_text_bbox(sn["text"], sn["x"], sn["y"], font_size=sn["fontSize"], align_mode=sn["alignMode"])
+        if (
+            snb["minX"] < notes_area["minX"] - EPS
+            or snb["minY"] < notes_area["minY"] - EPS
+            or snb["maxX"] > notes_area["maxX"] + EPS
+            or snb["maxY"] > notes_area["maxY"] + EPS
+        ):
+            errors.append({
+                "code": "SHEET_NOTE_OUT_OF_AREA",
+                "message": (
+                    f"sheetNotes[{sn['index']}] ('{sn['text'][:30]}') bbox {snb} exceeds lower-left "
+                    f"notes area {notes_area}. Shorten or wrap the note within the lower-left blank zone."
+                ),
+                "noteIndex": sn["index"],
+            })
+        if _bbox_overlap(snb, sheet_title_block_bbox):
+            errors.append({
+                "code": "SHEET_NOTE_OUT_OF_AREA",
+                "message": f"sheetNotes[{sn['index']}] overlaps lower-right title block {sheet_title_block_bbox}.",
+                "noteIndex": sn["index"],
+            })
+        for blk in resolved_blocks:
+            if _bbox_overlap(snb, blk["bbox"]):
+                errors.append({
+                    "code": "SHEET_NOTE_OUT_OF_AREA",
+                    "message": f"sheetNotes[{sn['index']}] overlaps block '{blk['id']}' ({blk['title']}). Keep lower-left blank zone clear for sheetNotes.",
+                    "noteIndex": sn["index"],
+                    "blockId": blk["id"],
+                })
+        sheet_note_boxes.append({"index": sn["index"], "text": sn["text"], "bbox": snb})
+
     # Space utilization & oversized-sheet detection when blocks are used
     if resolved_blocks:
-        usable_area = sheet_usable_area(sheet_profile)
+        # If all blocks sit cleanly above the lower-left blank zone (y >= titleBlock.maxY),
+        # evaluate coverage against the upper main blocks area so leaving lower-left blank for sheetNotes is rewarded!
+        all_above_notes = all(b["bbox"]["minY"] >= sheet_title_block_bbox["maxY"] - EPS for b in resolved_blocks)
+        usable_area = sheet_profile["mainBlocksArea"] if all_above_notes else sheet_usable_area(sheet_profile)
         blocks_area = sum(
             (b["bbox"]["maxX"] - b["bbox"]["minX"]) * (b["bbox"]["maxY"] - b["bbox"]["minY"])
             for b in resolved_blocks
@@ -1756,6 +1904,8 @@ def lint_schematic_spec(
             "symbolName": sheet_profile["symbolName"],
             "innerBBox": sheet_inner_bbox,
             "titleBlockBBox": sheet_title_block_bbox,
+            "notesAreaBBox": sheet_profile["notesAreaBBox"],
+            "mainBlocksAreaBBox": sheet_profile["mainBlocksAreaBBox"],
             "reason": sheet_info["reason"],
         },
         "errorCount": len(errors),
@@ -1770,6 +1920,7 @@ def lint_schematic_spec(
             "netLabels": len(spec.get("netLabels") or []),
             "blocks": len(resolved_blocks),
             "blockTexts": len(all_block_texts),
+            "sheetNotes": len(resolved_sheet_notes),
         },
     }
 

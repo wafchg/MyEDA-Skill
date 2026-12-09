@@ -30,7 +30,7 @@ from sch_ops import (
     ensure_sheet_frame,
     get_runtime_env,
 )
-from sch_sheets import resolve_sheet_for_spec
+from sch_sheets import resolve_sheet_for_spec, resolve_sheet_notes
 from sch_save_verify import (
     export_post_save_screenshot,
     native_save_and_persist,
@@ -370,14 +370,18 @@ def run_pipeline(
             batch = apply_schematic_ops(client, sid, identity, ops)
             report["stages"]["pulse2Write"] = batch["counts"]
 
-            # Optional functional block frames (crisp black rect + bottom-right title + red notes)
+            # Functional block frames (black rect + bottom-right title) & lower-left global sheetNotes
             blocks = spec.get("blocks") or []
+            sheet_notes = resolve_sheet_notes(spec, sheet_info["profile"])
             block_res = {"rectCount": 0, "textCount": 0}
-            if blocks:
-                block_res = apply_block_frames_and_texts(client, sid, identity, blocks)
+            if blocks or sheet_notes:
+                block_res = apply_block_frames_and_texts(
+                    client, sid, identity, blocks, sheet_notes=sheet_notes
+                )
                 report["stages"]["blockFrames"] = {
                     "rectCount": block_res["rectCount"],
                     "textCount": block_res["textCount"],
+                    "sheetNoteCount": len(sheet_notes),
                 }
 
             # Native Save + Dual Persist Barriers + Disk Check
@@ -405,7 +409,7 @@ def run_pipeline(
                 expected_min_wires=batch["counts"]["wires"],
                 expected_min_net_flags=len(spec.get("netFlags") or []),
                 expected_rects=block_res["rectCount"] if blocks else None,
-                expected_texts=block_res["textCount"] if blocks else None,
+                expected_texts=block_res["textCount"] if (blocks or sheet_notes) else None,
             )
             report["stages"]["postSaveConsistency"] = {
                 "ok": verify_res["ok"],

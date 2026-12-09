@@ -33,6 +33,7 @@ from sch_save_verify import (
     native_save_and_persist,
     verify_post_save_consistency,
 )
+from sch_sheets import resolve_sheet_for_spec, resolve_sheet_notes
 
 
 def capture_block_screenshots(
@@ -301,10 +302,15 @@ def patch_single_block(
 
     sub_spec = _filter_spec_for_block(spec, target_blk, truth)
     sub_ops = _build_ops_from_spec(sub_spec, truth)
+    sheet_info = resolve_sheet_for_spec(spec, truth_cache=truth, sheet_override=sheet)
+    sheet_notes_count = len(resolve_sheet_notes(spec, sheet_info["profile"]))
     total_expected_rects = len(blocks)
-    total_expected_texts = sum(
-        (1 if str(b.get("title") or "").strip() else 0) + len(b.get("notes") or [])
-        for b in blocks
+    total_expected_texts = (
+        sum(
+            (1 if str(b.get("title") or "").strip() else 0) + len(b.get("notes") or [])
+            for b in blocks
+        )
+        + sheet_notes_count
     )
 
     client = EdaCliClient()
