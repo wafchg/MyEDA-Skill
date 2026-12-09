@@ -21,29 +21,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from eda_client import EdaCliClient, EdaCliError, normalize_path
+from eda_client import EdaCliClient, EdaCliError, env_flag, normalize_path
 from sch_drc_audit import run_drc_and_netlist_audit
 from sch_lint_forward import lint_schematic_spec
 from sch_ops import apply_block_frames_and_texts, apply_schematic_ops, ensure_schematic_identity
 from sch_pipeline import _build_ops_from_spec
 from sch_save_verify import PNG_MAGIC, native_save_and_persist, verify_post_save_consistency
-
-
-def _find_reusable_session(client: EdaCliClient, project_path: Path) -> Optional[str]:
-    """If the target .eprj3 project is already open in a live session, reuse it without opening a duplicate window."""
-    target = normalize_path(project_path).lower()
-    target_stem = project_path.stem.lower()
-    try:
-        for s in client.session_list():
-            if s.get("status") == "closed":
-                continue
-            spath = str(s.get("path") or "").replace("\\", "/").lower()
-            stitle = str(s.get("title") or "").lower()
-            if (spath and (spath == target or target_stem in spath)) or (stitle and target_stem in stitle):
-                return str(s["sessionId"])
-    except Exception:
-        pass
-    return None
 
 
 def capture_block_screenshots(
@@ -288,6 +271,8 @@ def patch_single_block(
     out_dir: Path,
     strict: bool = False,
     close_after: bool = False,
+    headless: bool = False,
+    sheet: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Pulse 3 Surgical Patch:
@@ -298,7 +283,7 @@ def patch_single_block(
     """
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     truth = json.loads(truth_cache_path.read_text(encoding="utf-8"))
-    lint_res = lint_schematic_spec(spec, truth, strict=strict)
+    lint_res = lint_schematic_spec(spec, truth, strict=strict, sheet=sheet)
     if not lint_res["ok"]:
         return {"ok": False, "blockedAt": "l2ForwardLint", "l2ForwardLint": lint_res}
 
@@ -316,7 +301,6 @@ def patch_single_block(
     )
 
     client = EdaCliClient()
-    reused_sid = _find_reusable_session(client, project_path)
     disk_root = project_path.parent if project_path.is_file() else project_path
 
     def _execute(sid: str) -> Dict[str, Any]:
@@ -349,13 +333,15 @@ def patch_single_block(
             "blockScreenshot": shots[0],
         }
 
-    if reused_sid:
-        res = _execute(reused_sid)
-        res["sessionReused"] = True
-        return res
-    with client.session(project_path=project_path, headless=False, keep_open=not close_after) as sess:
+    with client.session(
+        project_path=project_path,
+        headless=headless,
+        keep_open=not (close_after or headless),
+        reuse=True,
+        lock_owner=f"patch:{project_path.stem}:{block_id}",
+    ) as sess:
         res = _execute(str(sess["sessionId"]))
-        res["sessionReused"] = False
+        res["sessionReused"] = bool(sess.get("reused", False))
         return res
 
 
@@ -370,6 +356,7 @@ def main() -> int:
     p_cap.add_argument("--block", action="append", default=None, help="Specific block id(s) to capture (default: all)")
     p_cap.add_argument("--pad", type=float, default=12.0, help="Padding around block border (10mil units)")
     p_cap.add_argument("--width", type=int, default=1600, help="Output PNG width in pixels")
+    p_cap.add_argument("--headless", action="store_true", help="Run headless if a new session must be opened")
     p_cap.add_argument("--close-after", action="store_true", help="Close session if opened by this script")
 
     p_patch = sub.add_parser("patch", help="Surgically clear and redraw ONLY one block without touching others")
@@ -378,12 +365,16 @@ def main() -> int:
     p_patch.add_argument("--truth-cache", required=True, help="Path to truth_cache.json")
     p_patch.add_argument("--block", required=True, help="Target block id to patch")
     p_patch.add_argument("--out", required=True, help="Output directory for post-patch block PNG")
+    p_patch.add_argument("--sheet", default=None, help="Optional sheet size override (auto|A4|A3|A2|A1)")
     p_patch.add_argument("--strict", action="store_true", help="Strict lint & DRC mode")
+    p_patch.add_argument("--headless", action="store_true", help="Run headless if a new session must be opened")
     p_patch.add_argument("--close-after", action="store_true", help="Close session if opened by this script")
 
     args = parser.parse_args()
     proj_path = Path(args.project).expanduser().resolve()
     out_dir = Path(args.out).expanduser().resolve()
+    headless = bool(args.headless or env_flag("MYEDA_HEADLESS", False))
+    close_after = bool(args.close_after or env_flag("MYEDA_CLOSE_AFTER", False))
 
     if args.cmd == "patch":
         res = patch_single_block(
@@ -393,7 +384,9 @@ def main() -> int:
             block_id=args.block,
             out_dir=out_dir,
             strict=args.strict,
-            close_after=args.close_after,
+            close_after=close_after,
+            headless=headless,
+            sheet=args.sheet,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if res.get("ok"):
@@ -406,23 +399,25 @@ def main() -> int:
         raise SystemExit("spec.json has no `blocks` defined.")
 
     client = EdaCliClient()
-    reused_sid = _find_reusable_session(client, proj_path)
-    if reused_sid:
-        identity = ensure_schematic_identity(client, reused_sid, create_if_empty=False)
+    with client.session(
+        project_path=proj_path,
+        headless=headless,
+        keep_open=not (close_after or headless),
+        reuse=True,
+        lock_owner=f"capture:{proj_path.stem}",
+    ) as sess:
+        sid = str(sess["sessionId"])
+        identity = ensure_schematic_identity(client, sid, create_if_empty=False)
         shots = capture_block_screenshots(
-            client, reused_sid, identity, blocks, out_dir,
+            client, sid, identity, blocks, out_dir,
             block_ids=args.block, pad=args.pad, width=args.width,
         )
-        res = {"ok": True, "sessionReused": True, "sessionId": reused_sid, "blocks": shots}
-    else:
-        with client.session(project_path=proj_path, headless=False, keep_open=not args.close_after) as sess:
-            sid = str(sess["sessionId"])
-            identity = ensure_schematic_identity(client, sid, create_if_empty=False)
-            shots = capture_block_screenshots(
-                client, sid, identity, blocks, out_dir,
-                block_ids=args.block, pad=args.pad, width=args.width,
-            )
-            res = {"ok": True, "sessionReused": False, "sessionId": sid, "blocks": shots}
+        res = {
+            "ok": True,
+            "sessionReused": bool(sess.get("reused", False)),
+            "sessionId": sid,
+            "blocks": shots,
+        }
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

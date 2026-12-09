@@ -3,8 +3,9 @@ MyEDA Schematic L1 - CLI Connection & Session Manager
 零第三方依赖（仅 Python 标准库），统一处理：
 1. 自动检测 lceda-pro / easyeda-pro CLI 安装路径
 2. doctor 探测、mode query、session list
-3. 可见窗口默认（--headless false）会话打开、复用与安全销毁（绝不误关 origin=user 用户窗口）
-4. 所有 invoke 统一走临时 --code-file，彻底避开 Windows 32KB 命令行限制与引号转义问题
+3. 跨进程全局互斥锁（OS 内核文件锁，进程崩溃自动释放），支持多 AI 并发自动排队不卡顿
+4. 同工程/通用活跃 Session 自动复用与安全销毁（绝不误关 origin=user 用户窗口，杜绝重复弹窗）
+5. 所有 invoke 统一走临时 --code-file，彻底避开 Windows 32KB 命令行限制与引号转义问题
 """
 
 from __future__ import annotations
@@ -14,10 +15,163 @@ import os
 import platform
 import subprocess
 import tempfile
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
+
+if platform.system().lower() == "windows":
+    import msvcrt
+else:
+    import fcntl
+
+
+_PROCESS_LOCK = threading.RLock()
+_LOCK_DEPTH = 0
+_LOCK_FD: Optional[int] = None
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    """Parse boolean environment variable (1/true/yes/on)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _default_lock_path() -> Path:
+    custom = os.environ.get("MYEDA_LOCK_FILE")
+    if custom:
+        return Path(custom).expanduser().resolve()
+    return Path(tempfile.gettempdir()) / "myeda_lceda_cli.lock"
+
+
+def _default_lock_timeout(override: Optional[float] = None) -> float:
+    if override is not None:
+        return float(override)
+    raw = os.environ.get("MYEDA_LOCK_TIMEOUT")
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            pass
+    return 300.0
+
+
+def _try_lock_fd(fd: int) -> bool:
+    if platform.system().lower() == "windows":
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_fd(fd: int) -> None:
+    if platform.system().lower() == "windows":
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+@contextmanager
+def eda_desktop_lock(
+    timeout_sec: Optional[float] = None,
+    poll_interval: float = 0.25,
+    owner: str = "",
+) -> Iterator[Path]:
+    """
+    Cross-process exclusive lock for JLCEDA / EasyEDA Pro single-instance Electron bridge.
+    - Reentrant within the same process (nested calls share the outer OS lock).
+    - Uses OS kernel file lock (msvcrt on Windows / flock on POSIX), so crashed workers never leave stale locks.
+    """
+    global _LOCK_DEPTH, _LOCK_FD
+
+    lock_path = _default_lock_path()
+    timeout = _default_lock_timeout(timeout_sec)
+
+    with _PROCESS_LOCK:
+        if _LOCK_DEPTH > 0 and _LOCK_FD is not None:
+            _LOCK_DEPTH += 1
+            reentrant = True
+        else:
+            reentrant = False
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+            # Ensure byte 0 exists for Windows msvcrt byte-range locking
+            if os.fstat(fd).st_size == 0:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.write(fd, b"L")
+                except OSError:
+                    pass
+
+            deadline = time.monotonic() + timeout
+            acquired = False
+            while True:
+                if _try_lock_fd(fd):
+                    acquired = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(poll_interval)
+
+            if not acquired:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise EdaCliError(
+                    "CLI_LOCK_TIMEOUT",
+                    f"Timed out after {timeout:.1f}s waiting for EasyEDA CLI desktop lock ({lock_path}). "
+                    "Another AI worker is currently using JLCEDA Pro.",
+                    {"lockPath": str(lock_path), "timeoutSec": timeout, "owner": owner},
+                )
+
+            # Write diagnostic metadata after byte 0 (never truncate byte 0 while locked)
+            try:
+                meta = json.dumps(
+                    {"pid": os.getpid(), "owner": owner, "acquiredAt": time.time()},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                os.lseek(fd, 1, os.SEEK_SET)
+                os.write(fd, b"\n" + meta + b" " * 32 + b"\n")
+            except OSError:
+                pass
+
+            _LOCK_FD = fd
+            _LOCK_DEPTH = 1
+
+    try:
+        yield lock_path
+    finally:
+        with _PROCESS_LOCK:
+            _LOCK_DEPTH = max(0, _LOCK_DEPTH - 1)
+            if not reentrant and _LOCK_DEPTH == 0 and _LOCK_FD is not None:
+                fd_to_close = _LOCK_FD
+                _LOCK_FD = None
+                try:
+                    _unlock_fd(fd_to_close)
+                finally:
+                    try:
+                        os.close(fd_to_close)
+                    except OSError:
+                        pass
 
 
 class EdaCliError(RuntimeError):
@@ -206,6 +360,59 @@ class EdaCliClient:
             "sessions": sessions,
         }
 
+    def desktop_lock(
+        self,
+        timeout_sec: Optional[float] = None,
+        owner: str = "",
+    ):
+        """Acquire cross-process lock before interacting with JLCEDA Pro desktop bridge."""
+        return eda_desktop_lock(timeout_sec=timeout_sec, owner=owner)
+
+    def find_reusable_session(
+        self,
+        project_path: Optional[str | Path] = None,
+        allow_reuse_any: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Find an existing live session to reuse so we do not spawn duplicate windows:
+        - When project_path is given: match an open session for the same .eprj3 project.
+        - When project_path is None and allow_reuse_any=True: reuse any live session (e.g. library truth pull).
+        """
+        try:
+            sessions = self.session_list()
+        except Exception:
+            return None
+
+        live = [s for s in sessions if s.get("status") != "closed" and s.get("sessionId")]
+        if not live:
+            return None
+
+        if project_path is not None:
+            p = Path(project_path).expanduser().resolve()
+            target = p.as_posix().lower()
+            target_stem = p.stem.lower()
+            # Prefer exact path match first
+            for s in live:
+                spath = str(s.get("path") or "").replace("\\", "/").lower()
+                if spath and spath == target:
+                    return s
+            # Fallback to stem match in path or window title
+            for s in live:
+                spath = str(s.get("path") or "").replace("\\", "/").lower()
+                stitle = str(s.get("title") or "").lower()
+                if (spath and target_stem in spath) or (stitle and target_stem in stitle):
+                    return s
+            return None
+
+        if allow_reuse_any:
+            # Prefer an existing user or CLI session that is already ready
+            for s in live:
+                if s.get("status") in ("alive", "ready", "open", "active", None):
+                    return s
+            return live[0]
+
+        return None
+
     def open_session(
         self,
         project_path: Optional[str | Path] = None,
@@ -251,18 +458,50 @@ class EdaCliClient:
         project_path: Optional[str | Path] = None,
         headless: bool = False,
         keep_open: bool = False,
+        reuse: bool = True,
+        allow_reuse_any: bool = False,
+        use_lock: bool = True,
+        lock_timeout_sec: Optional[float] = None,
+        lock_owner: str = "",
     ) -> Iterator[Dict[str, Any]]:
-        """Context manager that guarantees CLI-created session cleanup on exit/error."""
-        info = self.open_session(project_path=project_path, headless=headless)
-        sid = str(info["sessionId"])
-        try:
-            yield info
-        finally:
-            if not keep_open:
-                try:
-                    self.close_session(sid, destroy=True)
-                except Exception:
-                    pass
+        """
+        Context manager with cross-process desktop lock, session reuse, and guaranteed cleanup:
+        - Acquires cross-process lock first so concurrent AI workers queue cleanly without freezing JLCEDA.
+        - Reuses an existing matching session when available (never closes a reused session on exit).
+        - Otherwise opens a new session and closes it on exit unless keep_open=True.
+        """
+        @contextmanager
+        def _noop_lock():
+            yield None
+
+        lock_ctx = (
+            self.desktop_lock(timeout_sec=lock_timeout_sec, owner=lock_owner or str(project_path or "session"))
+            if use_lock
+            else _noop_lock()
+        )
+        with lock_ctx:
+            reused_info = (
+                self.find_reusable_session(project_path=project_path, allow_reuse_any=allow_reuse_any)
+                if reuse
+                else None
+            )
+            if reused_info is not None:
+                info = dict(reused_info)
+                info["reused"] = True
+                yield info
+                return
+
+            info = dict(self.open_session(project_path=project_path, headless=headless))
+            info["reused"] = False
+            sid = str(info["sessionId"])
+            try:
+                yield info
+            finally:
+                if not keep_open:
+                    try:
+                        self.close_session(sid, destroy=True)
+                    except Exception:
+                        pass
 
     def invoke_js(
         self,

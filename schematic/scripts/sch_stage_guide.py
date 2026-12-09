@@ -34,11 +34,11 @@ ERROR_HINTS: Dict[str, Dict[str, str]] = {
     },
     "BLOCK_OUT_OF_SHEET": {
         "stage": "planning",
-        "hint": "方框须严格位于默认 A4 内框 x∈[20,1150], y∈[20,805] 内。",
+        "hint": "方框超出当前所选图纸（A4/A3/A2/A1）内框，请收缩至报告中 innerBBox 范围内，或在未锁定纸张时升级至更大标准纸张。",
     },
     "BLOCK_OVERLAPS_TITLE_BLOCK": {
         "stage": "planning",
-        "hint": "避开 A4 右下角标题栏禁区 x∈[455,1165], y∈[5,195]。",
+        "hint": "避开当前图纸右下角标题栏禁区（详见报告中 sheet.titleBlockBBox）。",
     },
     "BLOCK_GUTTER_TOO_WIDE": {
         "stage": "planning",

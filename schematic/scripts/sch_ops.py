@@ -589,3 +589,91 @@ def apply_block_frames_and_texts(
         args={"identity": identity, "blocks": blocks},
         timeout_ms=timeout_ms,
     )
+
+
+def ensure_sheet_frame(
+    client: EdaCliClient,
+    session_id: str,
+    identity: Dict[str, Any],
+    sheet_profile: Dict[str, Any],
+    timeout_ms: int = 60000,
+) -> Dict[str, Any]:
+    """
+    Ensure the active schematic page uses the target JLCEDA official Drawing-Symbol_* sheet frame
+    (A4 / A3 / A2 / A1). If the current page already has the target sheet frame, does nothing.
+    """
+    js = """
+    const { identity, sheetProfile } = __CLI__.args;
+    const tabId = await eda.dmt_EditorControl.openDocument(identity.pageUuid);
+    if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000))) {
+      throw new Error(`SHEET_FRAME_PAGE_NOT_READY: pageUuid=${identity.pageUuid}`);
+    }
+    await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 });
+
+    const targetName = String(sheetProfile.symbolName || '');
+    const targetUuid = String(sheetProfile.symbolUuid || '');
+    const targetLibUuid = String(sheetProfile.libraryUuid || '');
+
+    const allComps = (await eda.sch_PrimitiveComponent.getAll()) || [];
+    const existingSheets = [];
+    for (const c of allComps) {
+      const ctype = String((c.getState_ComponentType && c.getState_ComponentType()) || '').toLowerCase();
+      const cname = String((c.getState_Name && c.getState_Name()) || '');
+      const pid = c.getState_PrimitiveId ? c.getState_PrimitiveId() : null;
+      if (ctype === 'sheet' || /^Drawing-Symbol_/i.test(cname)) {
+        existingSheets.push({
+          primitiveId: pid,
+          name: cname,
+          x: c.getState_X ? Number(c.getState_X()) : 0,
+          y: c.getState_Y ? Number(c.getState_Y()) : 0,
+        });
+      }
+    }
+
+    if (existingSheets.length === 1 && existingSheets[0].name === targetName) {
+      return {
+        ok: true,
+        action: 'kept',
+        sheetSize: sheetProfile.size,
+        symbolName: targetName,
+        primitiveId: existingSheets[0].primitiveId,
+      };
+    }
+
+    const originX = existingSheets.length > 0 ? existingSheets[0].x : 0;
+    const originY = existingSheets.length > 0 ? existingSheets[0].y : 0;
+    const oldIds = existingSheets.map(s => s.primitiveId).filter(Boolean);
+    if (oldIds.length > 0) {
+      await eda.sch_PrimitiveComponent.delete(oldIds);
+    }
+
+    const created = await eda.sch_PrimitiveComponent.create(
+      { libraryUuid: targetLibUuid, uuid: targetUuid },
+      originX,
+      originY,
+      undefined,
+      0,
+      false,
+      false,
+      false
+    );
+    if (!created) {
+      throw new Error(`SHEET_FRAME_CREATE_FAILED: ${targetName} (${targetUuid})`);
+    }
+    await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 });
+    return {
+      ok: true,
+      action: 'replaced',
+      sheetSize: sheetProfile.size,
+      symbolName: targetName,
+      removedIds: oldIds,
+      primitiveId: created.getState_PrimitiveId ? created.getState_PrimitiveId() : null,
+      origin: { x: originX, y: originY },
+    };
+    """
+    return client.invoke_js(
+        session_id,
+        js,
+        args={"identity": identity, "sheetProfile": sheet_profile},
+        timeout_ms=timeout_ms,
+    )

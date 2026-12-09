@@ -19,7 +19,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from eda_client import EdaCliClient
+from eda_client import EdaCliClient, env_flag
+from sch_sheets import recommend_sheet_from_truth
 
 
 def _part_cache_key(part: Dict[str, Any]) -> str:
@@ -140,22 +141,30 @@ def pull_truth_for_spec(
     client: Optional[EdaCliClient] = None,
     session_id: Optional[str] = None,
     headless: bool = False,
+    sheet_override: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Pull and save truth_cache.json for all parts referenced in spec.json."""
+    """Pull and save truth_cache.json for all parts referenced in spec.json, plus recommended sheet size."""
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     parts = collect_unique_parts(spec)
     if not parts:
         raise ValueError("No parts/components found in spec.json")
 
-    own_client = client is None
     cli = client or EdaCliClient()
 
     if session_id:
-        data = pull_truth_in_session(cli, session_id, parts)
+        with cli.desktop_lock(owner=f"truth_pull:{spec_path.name}"):
+            data = pull_truth_in_session(cli, session_id, parts)
     else:
-        with cli.session(headless=headless, keep_open=False) as sess:
+        with cli.session(
+            headless=headless,
+            keep_open=False,
+            reuse=True,
+            allow_reuse_any=True,
+            lock_owner=f"truth_pull:{spec_path.name}",
+        ) as sess:
             data = pull_truth_in_session(cli, str(sess["sessionId"]), parts)
 
+    data["recommendedSheet"] = recommend_sheet_from_truth(spec, data, sheet_override=sheet_override)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data
@@ -165,10 +174,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="MyEDA Pulse 1: Pull real library symbol geometry into truth_cache.json")
     parser.add_argument("--spec", required=True, help="Path to schematic_spec.json")
     parser.add_argument("--out", required=True, help="Output path for truth_cache.json")
+    parser.add_argument("--sheet", default=None, help="Optional explicit sheet size (auto|A4|A3|A2|A1)")
     parser.add_argument("--headless", action="store_true", help="Use headless session for pulling truth")
     args = parser.parse_args()
 
-    res = pull_truth_for_spec(Path(args.spec), Path(args.out), headless=args.headless)
+    headless = bool(args.headless or env_flag("MYEDA_HEADLESS", False))
+    res = pull_truth_for_spec(Path(args.spec), Path(args.out), headless=headless, sheet_override=args.sheet)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 

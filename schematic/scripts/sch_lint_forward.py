@@ -59,13 +59,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from sch_sheets import SHEET_PROFILES, resolve_sheet_for_spec, sheet_usable_area
 from sch_truth_pull import _part_cache_key
 
 EPS = 1e-6
 
 # Default JLCEDA Pro A4 Drawing-Symbol_A4 inner usable bounds & lower-right title block (10mil units)
-A4_INNER_BBOX = {"minX": 20.0, "minY": 20.0, "maxX": 1150.0, "maxY": 805.0}
-A4_TITLE_BLOCK_BBOX = {"minX": 455.0, "minY": 5.0, "maxX": 1165.0, "maxY": 195.0}
+A4_INNER_BBOX = SHEET_PROFILES["A4"]["innerBBox"]
+A4_TITLE_BLOCK_BBOX = SHEET_PROFILES["A4"]["titleBlockBBox"]
 
 
 def estimate_text_bbox(
@@ -297,9 +298,16 @@ def lint_schematic_spec(
     truth_cache: Dict[str, Any],
     min_clearance: float = 20.0,
     strict: bool = False,
+    sheet: Optional[str] = None,
 ) -> Dict[str, Any]:
     errors: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
+
+    sheet_info = resolve_sheet_for_spec(spec, truth_cache=truth_cache, sheet_override=sheet)
+    sheet_size = sheet_info["size"]
+    sheet_profile = sheet_info["profile"]
+    sheet_inner_bbox = sheet_profile["innerBBox"]
+    sheet_title_block_bbox = sheet_profile["titleBlockBBox"]
 
     truth_parts: Dict[str, Any] = truth_cache.get("parts") or {}
     resolved_comps: Dict[str, Dict[str, Any]] = {}
@@ -442,11 +450,12 @@ def lint_schematic_spec(
         }
 
         # Title-block proximity warning (only when blocks are not explicitly defined)
-        if not (spec.get("blocks") or []) and body_bbox and _bbox_overlap(body_bbox, A4_TITLE_BLOCK_BBOX):
+        if not (spec.get("blocks") or []) and body_bbox and _bbox_overlap(body_bbox, sheet_title_block_bbox):
             warnings.append({
                 "code": "TITLE_BLOCK_PROXIMITY",
-                "message": f"Component '{ref}' ({des}) bbox {body_bbox} overlaps default A4 title block area.",
+                "message": f"Component '{ref}' ({des}) bbox {body_bbox} overlaps {sheet_size} title block area {sheet_title_block_bbox}.",
                 "ref": ref,
+                "sheetSize": sheet_size,
             })
 
     # 2. Component body overlap & clearance check
@@ -1042,25 +1051,27 @@ def lint_schematic_spec(
         title_y = float(blk.get("titleY", bbox["minY"] + 8.0))
         title_bbox = estimate_text_bbox(title, title_x, title_y, font_size=title_size, align_mode=9) if title else None
 
-        # A4 inner sheet bounds check
+        # Active sheet inner bounds check (auto-fitted or explicitly locked A4/A3/A2/A1)
         if (
-            bbox["minX"] < A4_INNER_BBOX["minX"] - EPS
-            or bbox["minY"] < A4_INNER_BBOX["minY"] - EPS
-            or bbox["maxX"] > A4_INNER_BBOX["maxX"] + EPS
-            or bbox["maxY"] > A4_INNER_BBOX["maxY"] + EPS
+            bbox["minX"] < sheet_inner_bbox["minX"] - EPS
+            or bbox["minY"] < sheet_inner_bbox["minY"] - EPS
+            or bbox["maxX"] > sheet_inner_bbox["maxX"] + EPS
+            or bbox["maxY"] > sheet_inner_bbox["maxY"] + EPS
         ):
             errors.append({
                 "code": "BLOCK_OUT_OF_SHEET",
-                "message": f"Block '{bid}' ({title}) bbox {bbox} exceeds A4 inner sheet {A4_INNER_BBOX}.",
+                "message": f"Block '{bid}' ({title}) bbox {bbox} exceeds {sheet_size} inner sheet {sheet_inner_bbox}.",
                 "blockId": bid,
+                "sheetSize": sheet_size,
             })
 
         # Title-block collision check
-        if _bbox_overlap(bbox, A4_TITLE_BLOCK_BBOX):
+        if _bbox_overlap(bbox, sheet_title_block_bbox):
             errors.append({
                 "code": "BLOCK_OVERLAPS_TITLE_BLOCK",
-                "message": f"Block '{bid}' ({title}) bbox {bbox} overlaps A4 lower-right title block {A4_TITLE_BLOCK_BBOX}.",
+                "message": f"Block '{bid}' ({title}) bbox {bbox} overlaps {sheet_size} lower-right title block {sheet_title_block_bbox}.",
                 "blockId": bid,
+                "sheetSize": sheet_size,
             })
 
         if title and title_bbox:
@@ -1241,10 +1252,7 @@ def lint_schematic_spec(
 
     # Space utilization warning when blocks are used
     if resolved_blocks:
-        usable_area = (
-            (A4_INNER_BBOX["maxX"] - A4_INNER_BBOX["minX"]) * (A4_INNER_BBOX["maxY"] - A4_INNER_BBOX["minY"])
-            - (A4_INNER_BBOX["maxX"] - A4_TITLE_BLOCK_BBOX["minX"]) * (A4_TITLE_BLOCK_BBOX["maxY"] - A4_INNER_BBOX["minY"])
-        )
+        usable_area = sheet_usable_area(sheet_profile)
         blocks_area = sum(
             (b["bbox"]["maxX"] - b["bbox"]["minX"]) * (b["bbox"]["maxY"] - b["bbox"]["minY"])
             for b in resolved_blocks
@@ -1253,8 +1261,9 @@ def lint_schematic_spec(
         if ratio < 0.70:
             warnings.append({
                 "code": "BLOCK_SPACE_UNDERUTILIZED",
-                "message": f"Functional blocks cover only {ratio * 100:.1f}% of usable A4 area (<70%). Expand blocks to cleanly tile the sheet.",
+                "message": f"Functional blocks cover only {ratio * 100:.1f}% of usable {sheet_size} area (<70%). Expand blocks to cleanly tile the {sheet_size} sheet.",
                 "coverageRatio": round(ratio, 3),
+                "sheetSize": sheet_size,
             })
 
     ok = len(errors) == 0
@@ -1262,11 +1271,20 @@ def lint_schematic_spec(
     return {
         "ok": strict_ok if strict else ok,
         "strict": strict,
+        "sheet": {
+            "size": sheet_size,
+            "mode": sheet_info["mode"],
+            "symbolName": sheet_profile["symbolName"],
+            "innerBBox": sheet_inner_bbox,
+            "titleBlockBBox": sheet_title_block_bbox,
+            "reason": sheet_info["reason"],
+        },
         "errorCount": len(errors),
         "warningCount": len(warnings),
         "errors": errors,
         "warnings": warnings,
         "summary": {
+            "sheetSize": sheet_size,
             "components": len(resolved_comps),
             "wireSegments": len(all_segments),
             "netFlags": len(spec.get("netFlags") or []),
@@ -1281,13 +1299,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="MyEDA L2 Offline Forward Schematic Linter")
     parser.add_argument("--spec", required=True, help="Path to schematic_spec.json")
     parser.add_argument("--truth", required=True, help="Path to truth_cache.json")
+    parser.add_argument("--sheet", default=None, help="Sheet size override (auto|A4|A3|A2|A1); defaults to spec.sheetSize or auto")
     parser.add_argument("--min-clearance", type=float, default=20.0, help="Min component clearance in 10mil units")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as blocking errors")
     args = parser.parse_args()
 
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
     truth = json.loads(Path(args.truth).read_text(encoding="utf-8"))
-    res = lint_schematic_spec(spec, truth, min_clearance=args.min_clearance, strict=args.strict)
+    res = lint_schematic_spec(spec, truth, min_clearance=args.min_clearance, strict=args.strict, sheet=args.sheet)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["ok"] else 2
 

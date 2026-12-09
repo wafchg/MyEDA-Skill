@@ -20,15 +20,17 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from eda_client import EdaCliClient, EdaCliError
+from eda_client import EdaCliClient, EdaCliError, env_flag
 from sch_drc_audit import run_drc_and_netlist_audit
 from sch_lint_forward import _point_on_ortho_segment, _transform_point, lint_schematic_spec
 from sch_ops import (
     apply_block_frames_and_texts,
     apply_schematic_ops,
     ensure_schematic_identity,
+    ensure_sheet_frame,
     get_runtime_env,
 )
+from sch_sheets import resolve_sheet_for_spec
 from sch_save_verify import (
     export_post_save_screenshot,
     native_save_and_persist,
@@ -265,6 +267,7 @@ def run_pipeline(
     refresh_truth: bool = False,
     project_path: Optional[str] = None,
     create_project_name: Optional[str] = None,
+    sheet: Optional[str] = None,
     lint_only: bool = False,
     strict: bool = False,
     headless: bool = False,
@@ -283,11 +286,12 @@ def run_pipeline(
 
     # --- Pulse 1: Truth Pull ---
     if refresh_truth or not cache_path.exists():
-        truth = pull_truth_for_spec(spec_path, cache_path, headless=headless)
+        truth = pull_truth_for_spec(spec_path, cache_path, headless=headless, sheet_override=sheet)
         report["stages"]["pulse1Truth"] = {
             "source": "fresh_pull",
             "ok": truth.get("ok"),
             "pulledCount": truth.get("pulledCount"),
+            "recommendedSheet": truth.get("recommendedSheet"),
             "errors": truth.get("errors"),
         }
     else:
@@ -296,10 +300,13 @@ def run_pipeline(
             "source": "cached",
             "ok": truth.get("ok", True),
             "pulledCount": len(truth.get("parts") or {}),
+            "recommendedSheet": truth.get("recommendedSheet"),
         }
 
     # --- L2 Forward Offline Lint (Hard Gate) + L3 Actionable Hints ---
-    lint_res = lint_schematic_spec(spec, truth, strict=strict)
+    sheet_info = resolve_sheet_for_spec(spec, truth_cache=truth, sheet_override=sheet)
+    lint_res = lint_schematic_spec(spec, truth, strict=strict, sheet=sheet)
+    report["sheet"] = lint_res.get("sheet")
     report["stages"]["l2ForwardLint"] = lint_res
     l3_hints = get_hints_for_lint(lint_res)
     if l3_hints:
@@ -316,102 +323,114 @@ def run_pipeline(
 
     # --- Pulse 2: Write + Native Save + Disk Check + Post-Save Audit & Screenshot ---
     client = EdaCliClient()
-    health = client.health_check()
-    run_mode = (health.get("mode") or {}).get("mode", "")
-    report["stages"]["health"] = {
-        "version": (health.get("detection") or {}).get("version"),
-        "mode": run_mode,
-    }
-    if run_mode == "ONLINE" and not allow_online:
-        raise EdaCliError(
-            "ONLINE_MODE_BLOCKED",
-            "Client is in ONLINE mode. Switch to HALF_OFFLINE/OFFLINE for reliable local .eprj3 wire persistence (or pass --allow-online to override).",
-            health["mode"],
-        )
-
     ops = _build_ops_from_spec(spec, truth)
     local_eprj_path: Optional[Path] = Path(project_path).expanduser().resolve() if project_path else None
 
-    with client.session(project_path=local_eprj_path, headless=headless, keep_open=keep_open) as sess:
-        sid = str(sess["sessionId"])
-        env = get_runtime_env(client, sid)
+    with client.desktop_lock(owner=f"pipeline:{spec_path.name}"):
+        health = client.health_check()
+        run_mode = (health.get("mode") or {}).get("mode", "")
+        report["stages"]["health"] = {
+            "version": (health.get("detection") or {}).get("version"),
+            "mode": run_mode,
+        }
+        if run_mode == "ONLINE" and not allow_online:
+            raise EdaCliError(
+                "ONLINE_MODE_BLOCKED",
+                "Client is in ONLINE mode. Switch to HALF_OFFLINE/OFFLINE for reliable local .eprj3 wire persistence (or pass --allow-online to override).",
+                health["mode"],
+            )
 
-        if not local_eprj_path:
-            pname = create_project_name or str(spec.get("projectName") or f"MyEDA_Sch_{spec_path.stem}")
-            created_proj = _create_local_project(client, sid, pname, env)
-            report["stages"]["project"] = created_proj
-            if created_proj.get("eprj3Path"):
-                local_eprj_path = Path(created_proj["eprj3Path"])
-        else:
-            report["stages"]["project"] = {"eprj3Path": local_eprj_path.as_posix()}
+        with client.session(
+            project_path=local_eprj_path,
+            headless=headless,
+            keep_open=keep_open,
+            reuse=True,
+            lock_owner=f"pipeline:{spec_path.name}",
+        ) as sess:
+            sid = str(sess["sessionId"])
+            report["sessionReused"] = bool(sess.get("reused", False))
+            env = get_runtime_env(client, sid)
 
-        identity = ensure_schematic_identity(client, sid, create_if_empty=True)
-        report["stages"]["identity"] = identity
+            if not local_eprj_path:
+                pname = create_project_name or str(spec.get("projectName") or f"MyEDA_Sch_{spec_path.stem}")
+                created_proj = _create_local_project(client, sid, pname, env)
+                report["stages"]["project"] = created_proj
+                if created_proj.get("eprj3Path"):
+                    local_eprj_path = Path(created_proj["eprj3Path"])
+            else:
+                report["stages"]["project"] = {"eprj3Path": local_eprj_path.as_posix()}
 
-        batch = apply_schematic_ops(client, sid, identity, ops)
-        report["stages"]["pulse2Write"] = batch["counts"]
+            identity = ensure_schematic_identity(client, sid, create_if_empty=True)
+            report["stages"]["identity"] = identity
 
-        # Optional functional block frames (crisp black rect + bottom-right title + red notes)
-        blocks = spec.get("blocks") or []
-        block_res = {"rectCount": 0, "textCount": 0}
-        if blocks:
-            block_res = apply_block_frames_and_texts(client, sid, identity, blocks)
-            report["stages"]["blockFrames"] = {
-                "rectCount": block_res["rectCount"],
-                "textCount": block_res["textCount"],
+            # Ensure official Drawing-Symbol_* sheet frame matches auto-selected or explicit sheet size
+            sheet_frame_res = ensure_sheet_frame(client, sid, identity, sheet_info["profile"])
+            report["stages"]["sheetFrame"] = sheet_frame_res
+
+            batch = apply_schematic_ops(client, sid, identity, ops)
+            report["stages"]["pulse2Write"] = batch["counts"]
+
+            # Optional functional block frames (crisp black rect + bottom-right title + red notes)
+            blocks = spec.get("blocks") or []
+            block_res = {"rectCount": 0, "textCount": 0}
+            if blocks:
+                block_res = apply_block_frames_and_texts(client, sid, identity, blocks)
+                report["stages"]["blockFrames"] = {
+                    "rectCount": block_res["rectCount"],
+                    "textCount": block_res["textCount"],
+                }
+
+            # Native Save + Dual Persist Barriers + Disk Check
+            disk_root = local_eprj_path.parent if (local_eprj_path and local_eprj_path.is_file()) else local_eprj_path
+            save_res = native_save_and_persist(
+                client=client,
+                session_id=sid,
+                identity=identity,
+                project_path=disk_root,
+            )
+            report["stages"]["nativeSave"] = {
+                "ok": save_res["ok"],
+                "saved": save_res["saveResult"]["saved"],
+                "prePersist": save_res["saveResult"]["prePersist"],
+                "postPersist": save_res["saveResult"]["postPersist"],
+                "diskAfter": save_res["diskAfter"],
             }
 
-        # Native Save + Dual Persist Barriers + Disk Check
-        disk_root = local_eprj_path.parent if (local_eprj_path and local_eprj_path.is_file()) else local_eprj_path
-        save_res = native_save_and_persist(
-            client=client,
-            session_id=sid,
-            identity=identity,
-            project_path=disk_root,
-        )
-        report["stages"]["nativeSave"] = {
-            "ok": save_res["ok"],
-            "saved": save_res["saveResult"]["saved"],
-            "prePersist": save_res["saveResult"]["prePersist"],
-            "postPersist": save_res["saveResult"]["postPersist"],
-            "diskAfter": save_res["diskAfter"],
-        }
+            # Post-Save Consistency Verification (including anti-duplicate rect/text readback!)
+            verify_res = verify_post_save_consistency(
+                client=client,
+                session_id=sid,
+                identity=identity,
+                expected_components=batch["created"]["components"],
+                expected_min_wires=batch["counts"]["wires"],
+                expected_min_net_flags=len(spec.get("netFlags") or []),
+                expected_rects=block_res["rectCount"] if blocks else None,
+                expected_texts=block_res["textCount"] if blocks else None,
+            )
+            report["stages"]["postSaveConsistency"] = {
+                "ok": verify_res["ok"],
+                "counts": verify_res["counts"],
+                "issues": verify_res["issues"],
+            }
 
-        # Post-Save Consistency Verification (including anti-duplicate rect/text readback!)
-        verify_res = verify_post_save_consistency(
-            client=client,
-            session_id=sid,
-            identity=identity,
-            expected_components=batch["created"]["components"],
-            expected_min_wires=batch["counts"]["wires"],
-            expected_min_net_flags=len(spec.get("netFlags") or []),
-            expected_rects=block_res["rectCount"] if blocks else None,
-            expected_texts=block_res["textCount"] if blocks else None,
-        )
-        report["stages"]["postSaveConsistency"] = {
-            "ok": verify_res["ok"],
-            "counts": verify_res["counts"],
-            "issues": verify_res["issues"],
-        }
+            # Post-Save L2 Reverse Netlist Audit + Official DRC
+            audit_res = run_drc_and_netlist_audit(
+                client=client,
+                session_id=sid,
+                expected_nets=spec.get("expectedNets"),
+                strict_drc=strict,
+            )
+            report["stages"]["l2ReverseAuditAndDrc"] = audit_res
 
-        # Post-Save L2 Reverse Netlist Audit + Official DRC
-        audit_res = run_drc_and_netlist_audit(
-            client=client,
-            session_id=sid,
-            expected_nets=spec.get("expectedNets"),
-            strict_drc=strict,
-        )
-        report["stages"]["l2ReverseAuditAndDrc"] = audit_res
-
-        # Post-Save High-Res PNG Screenshot (strictly AFTER save!)
-        png_path = out_dir / f"{spec_path.stem}_post_save.png"
-        shot_res = export_post_save_screenshot(
-            client=client,
-            session_id=sid,
-            identity=identity,
-            output_path=png_path,
-        )
-        report["stages"]["postSaveScreenshot"] = shot_res
+            # Post-Save High-Res PNG Screenshot (strictly AFTER save!)
+            png_path = out_dir / f"{spec_path.stem}_post_save.png"
+            shot_res = export_post_save_screenshot(
+                client=client,
+                session_id=sid,
+                identity=identity,
+                output_path=png_path,
+            )
+            report["stages"]["postSaveScreenshot"] = shot_res
 
     report["eprj3Path"] = local_eprj_path.as_posix() if local_eprj_path else None
     report["ok"] = bool(
@@ -431,6 +450,7 @@ def main() -> int:
     parser.add_argument("--refresh-truth", action="store_true", help="Force re-pulling truth_cache.json")
     parser.add_argument("--project", default=None, help="Existing local .eprj3 file path")
     parser.add_argument("--create-project", default=None, help="Name for a new local .eprj3 project (when --project omitted)")
+    parser.add_argument("--sheet", default=None, help="Sheet size override (auto|A4|A3|A2|A1); defaults to spec.sheetSize or auto")
     parser.add_argument("--lint-only", action="store_true", help="Run Pulse 1 (if needed) + L2 offline forward lint only")
     parser.add_argument("--strict", action="store_true", help="Treat warnings as blocking errors")
     parser.add_argument("--headless", action="store_true", help="Run headless instead of visible window")
@@ -440,7 +460,9 @@ def main() -> int:
     args = parser.parse_args()
 
     out_dir = Path(args.out).expanduser().resolve()
-    keep_open = False if (args.close_after or args.headless) else bool(args.keep_open)
+    headless = bool(args.headless or env_flag("MYEDA_HEADLESS", False))
+    close_after = bool(args.close_after or env_flag("MYEDA_CLOSE_AFTER", False))
+    keep_open = False if (close_after or headless) else bool(args.keep_open)
     res = run_pipeline(
         spec_path=Path(args.spec).expanduser().resolve(),
         out_dir=out_dir,
@@ -448,9 +470,10 @@ def main() -> int:
         refresh_truth=args.refresh_truth,
         project_path=args.project,
         create_project_name=args.create_project,
+        sheet=args.sheet,
         lint_only=args.lint_only,
         strict=args.strict,
-        headless=args.headless,
+        headless=headless,
         keep_open=keep_open,
         allow_online=args.allow_online,
     )

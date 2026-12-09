@@ -1,0 +1,249 @@
+"""
+MyEDA Schematic - Standard Sheet Sizes & Auto-Selection (sch_sheets.py)
+统一管理嘉立创 EDA 专业版官方标准图框（A4 / A3 / A2 / A1）的真实尺寸、系统库 UUID 与智能选型：
+- 未指定图纸大小时（默认 auto）：
+  1. 规划期（Pulse 1）：根据真实器件数量、引脚规模与符号面积自动推荐最合适的标准纸张及精确内框坐标。
+  2. 校验与写入期（L2 / Pulse 2）：根据 spec.json 中 blocks / 器件的实际坐标自动匹配能容纳它们的最小标准纸张。
+- 显式指定图纸大小时（命令行 --sheet 或 spec.json 的 sheetSize）：
+  强制锁定该纸张进行 L2 越界校验与 Pulse 2 官方图框替换，绝不私自放大或缩小。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+SYSTEM_LIBRARY_UUID = "0819f05c4eef4c71ace90d822a990e87"
+
+SHEET_ORDER: Tuple[str, ...] = ("A4", "A3", "A2", "A1")
+
+# Exact JLCEDA Pro Drawing-Symbol_* inner usable bounds & lower-right title block (10mil units)
+SHEET_PROFILES: Dict[str, Dict[str, Any]] = {
+    "A4": {
+        "size": "A4",
+        "symbolName": "Drawing-Symbol_A4",
+        "symbolUuid": "dae013dc9fb24993ad62a51f9f80d9cd",
+        "libraryUuid": SYSTEM_LIBRARY_UUID,
+        "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 1150.0, "maxY": 805.0},
+        "titleBlockBBox": {"minX": 455.0, "minY": 5.0, "maxX": 1165.0, "maxY": 195.0},
+    },
+    "A3": {
+        "size": "A3",
+        "symbolName": "Drawing-Symbol_A3",
+        "symbolUuid": "b3ee1e6e9a054ea393eb4634fec943c6",
+        "libraryUuid": SYSTEM_LIBRARY_UUID,
+        "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 1635.0, "maxY": 1150.0},
+        "titleBlockBBox": {"minX": 940.0, "minY": 5.0, "maxX": 1650.0, "maxY": 195.0},
+    },
+    "A2": {
+        "size": "A2",
+        "symbolName": "Drawing-Symbol_A2",
+        "symbolUuid": "6607beade7374abd9cbe7b1cb1f95d13",
+        "libraryUuid": SYSTEM_LIBRARY_UUID,
+        "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 2320.0, "maxY": 1635.0},
+        "titleBlockBBox": {"minX": 1625.0, "minY": 5.0, "maxX": 2335.0, "maxY": 195.0},
+    },
+    "A1": {
+        "size": "A1",
+        "symbolName": "Drawing-Symbol_A1",
+        "symbolUuid": "c36c7d7e1cdb40a6a806f30913eeeeb2",
+        "libraryUuid": SYSTEM_LIBRARY_UUID,
+        "innerBBox": {"minX": 20.0, "minY": 20.0, "maxX": 3285.0, "maxY": 2320.0},
+        "titleBlockBBox": {"minX": 2590.0, "minY": 5.0, "maxX": 3300.0, "maxY": 195.0},
+    },
+}
+
+
+def sheet_usable_area(profile: Dict[str, Any]) -> float:
+    inner = profile["innerBBox"]
+    tb = profile["titleBlockBBox"]
+    total = (inner["maxX"] - inner["minX"]) * (inner["maxY"] - inner["minY"])
+    tb_overlap_w = max(0.0, min(inner["maxX"], tb["maxX"]) - max(inner["minX"], tb["minX"]))
+    tb_overlap_h = max(0.0, min(inner["maxY"], tb["maxY"]) - max(inner["minY"], tb["minY"]))
+    return max(1.0, total - tb_overlap_w * tb_overlap_h)
+
+
+for _k, _p in SHEET_PROFILES.items():
+    _p["usableArea"] = round(sheet_usable_area(_p), 1)
+
+
+def normalize_sheet_request(sheet: Optional[str]) -> str:
+    """Normalize sheet request string to 'AUTO' or one of 'A4'/'A3'/'A2'/'A1'."""
+    if sheet is None:
+        return "AUTO"
+    val = str(sheet).strip().upper()
+    if not val or val == "AUTO":
+        return "AUTO"
+    if val in SHEET_PROFILES:
+        return val
+    raise ValueError(f"Unsupported sheet size '{sheet}'. Expected one of: auto, A4, A3, A2, A1.")
+
+
+def get_sheet_profile(size: str) -> Dict[str, Any]:
+    key = str(size).strip().upper()
+    if key not in SHEET_PROFILES:
+        raise ValueError(f"Unknown sheet size '{size}'.")
+    return dict(SHEET_PROFILES[key])
+
+
+def recommend_sheet_from_truth(
+    spec: Dict[str, Any],
+    truth_cache: Dict[str, Any],
+    sheet_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Recommend the best standard sheet size during Pulse 1 (Planning) based on:
+    - explicit override / spec.sheetSize (if user specified one)
+    - total component count, total pin count, and real symbol area from truth_cache.json
+    """
+    req = normalize_sheet_request(sheet_override if sheet_override is not None else spec.get("sheetSize"))
+    if req != "AUTO":
+        prof = get_sheet_profile(req)
+        return {
+            "size": req,
+            "mode": "explicit",
+            "reason": "Explicitly specified by user/CLI/spec.json",
+            "innerBBox": prof["innerBBox"],
+            "titleBlockBBox": prof["titleBlockBBox"],
+            "symbolName": prof["symbolName"],
+        }
+
+    comps = spec.get("components") or []
+    parts = truth_cache.get("parts") or {}
+    comp_count = len(comps)
+    total_pins = 0
+    total_symbol_area = 0.0
+
+    for c in comps:
+        lcsc = str(c.get("lcsc") or "").strip().upper()
+        kw = str(c.get("keyword") or "").strip()
+        pkey = f"lcsc:{lcsc}" if lcsc else f"kw:{kw}"
+        entry = parts.get(pkey) or {}
+        geom = entry.get("geometry") or {}
+        pins = geom.get("pins") or []
+        total_pins += len(pins)
+        bbox = geom.get("fullBBox") or geom.get("bodyBBox")
+        if bbox:
+            w = max(20.0, float(bbox["maxX"]) - float(bbox["minX"]))
+            h = max(20.0, float(bbox["maxY"]) - float(bbox["minY"]))
+            # Add realistic routing & label halo around each symbol
+            total_symbol_area += (w + 45.0) * (h + 40.0)
+        else:
+            total_symbol_area += 105.0 * 90.0
+
+    # Wiring, block frames, title/notes, and readability typically require ~1.8x padded symbol area
+    estimated_needed_area = total_symbol_area * 1.8 + comp_count * 2500.0 + total_pins * 750.0
+
+    chosen = "A1"
+    for sz in SHEET_ORDER:
+        usable = SHEET_PROFILES[sz]["usableArea"]
+        # Keep comfortable density (< 78% of usable area) and pin/component thresholds
+        if sz == "A4" and comp_count <= 28 and total_pins <= 110 and estimated_needed_area <= usable * 0.80:
+            chosen = "A4"
+            break
+        if sz == "A3" and comp_count <= 65 and total_pins <= 260 and estimated_needed_area <= usable * 0.80:
+            chosen = "A3"
+            break
+        if sz == "A2" and comp_count <= 130 and total_pins <= 520 and estimated_needed_area <= usable * 0.80:
+            chosen = "A2"
+            break
+        if sz == "A1":
+            chosen = "A1"
+            break
+
+    prof = get_sheet_profile(chosen)
+    return {
+        "size": chosen,
+        "mode": "auto",
+        "reason": f"Auto-selected {chosen} for {comp_count} components / {total_pins} pins (est. area {round(estimated_needed_area)} vs usable {prof['usableArea']}).",
+        "metrics": {
+            "componentCount": comp_count,
+            "totalPins": total_pins,
+            "estimatedNeededArea": round(estimated_needed_area, 1),
+        },
+        "innerBBox": prof["innerBBox"],
+        "titleBlockBBox": prof["titleBlockBBox"],
+        "symbolName": prof["symbolName"],
+    }
+
+
+def resolve_sheet_for_spec(
+    spec: Dict[str, Any],
+    truth_cache: Optional[Dict[str, Any]] = None,
+    sheet_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve the active sheet profile for L2 linting & Pulse 2 drawing:
+    - Priority: sheet_override (--sheet) > spec['sheetSize'] > 'auto'
+    - If explicit (A4/A3/A2/A1): strictly lock to that sheet.
+    - If auto: pick the smallest standard sheet whose innerBBox fits all declared blocks
+      (or component coordinates if no blocks are declared).
+    """
+    req = normalize_sheet_request(sheet_override if sheet_override is not None else spec.get("sheetSize"))
+    if req != "AUTO":
+        prof = get_sheet_profile(req)
+        return {
+            "size": req,
+            "mode": "explicit",
+            "profile": prof,
+            "reason": "Explicitly locked by --sheet or spec.sheetSize",
+        }
+
+    max_x = 0.0
+    max_y = 0.0
+    has_coords = False
+
+    blocks = spec.get("blocks") or []
+    for b in blocks:
+        try:
+            bx = float(b["x"])
+            by = float(b["y"])
+            bw = float(b["width"])
+            bh = float(b["height"])
+            max_x = max(max_x, bx + bw)
+            max_y = max(max_y, by + bh)
+            has_coords = True
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    if not has_coords:
+        for c in spec.get("components") or []:
+            try:
+                max_x = max(max_x, float(c["x"]) + 60.0)
+                max_y = max(max_y, float(c["y"]) + 60.0)
+                has_coords = True
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    if not has_coords:
+        if truth_cache is not None:
+            rec = recommend_sheet_from_truth(spec, truth_cache)
+            prof = get_sheet_profile(rec["size"])
+            return {
+                "size": rec["size"],
+                "mode": "auto",
+                "profile": prof,
+                "reason": rec["reason"],
+            }
+        prof = get_sheet_profile("A4")
+        return {
+            "size": "A4",
+            "mode": "auto",
+            "profile": prof,
+            "reason": "Defaulted to A4 (no coordinates yet).",
+        }
+
+    eps = 0.5
+    chosen = "A1"
+    for sz in SHEET_ORDER:
+        inner = SHEET_PROFILES[sz]["innerBBox"]
+        if max_x <= inner["maxX"] + eps and max_y <= inner["maxY"] + eps:
+            chosen = sz
+            break
+
+    prof = get_sheet_profile(chosen)
+    return {
+        "size": chosen,
+        "mode": "auto",
+        "profile": prof,
+        "reason": f"Auto-fitted smallest standard sheet {chosen} for layout extent maxX={round(max_x, 1)}, maxY={round(max_y, 1)}.",
+    }
