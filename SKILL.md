@@ -23,7 +23,7 @@ description: >-
 
 > **模块路由（原理图与 PCB 物理分离）**：
 > - **原理图任务** → 先阅读 [schematic/SKILL.md](schematic/SKILL.md)，并统一通过 `schematic/scripts/`（零第三方依赖 Python 封装）执行连接、摆放、原生保存（`SCH_Document.save`）与严格后置的一致性验收/截图。
-> - **PCB 任务** → 独立规划于后续 `pcb/` 目录，不与原理图耦合。
+> - **PCB 任务** → 先阅读 [pcb/SKILL.md](pcb/SKILL.md)，基于已保存原理图通过 `pcb/scripts/pcb_pipeline.py` 执行原生 `importChanges()` 转 PCB、层数设置、离线 L2 布局防重合门禁、3mm 圆角紧凑板框与四角 M3 定位孔、原生保存与截图验收。
 > - 以下为官方 `easyeda-cli` L1 通用底层规范，继续作为全模块共同遵循的 CLI 基础规则。
 
 This skill teaches an AI agent to drive the EasyEDA Pro desktop client through
