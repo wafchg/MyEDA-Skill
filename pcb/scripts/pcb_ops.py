@@ -196,6 +196,8 @@ def pull_pcb_truth(
       const pid = c.getState_PrimitiveId();
       const des = String((c.getState_Designator && c.getState_Designator()) || '');
       const name = String((c.getState_Name && c.getState_Name()) || '');
+      const otherProps = (c.getState_OtherProperty && c.getState_OtherProperty()) || {};
+      const valueStr = String(otherProps.Value || otherProps.value || otherProps['标称值'] || '').trim();
       const fpObj = c.getState_Footprint ? c.getState_Footprint() : null;
       const fpName = String((fpObj && fpObj.name) || (c.getState_FootprintName && c.getState_FootprintName()) || '');
       const xMil = Number(c.getState_X());
@@ -252,6 +254,7 @@ def pull_pcb_truth(
         primitiveId: pid,
         designator: des,
         name,
+        value: valueStr,
         footprintName: fpName,
         layer,
         x: m2mm(xMil),

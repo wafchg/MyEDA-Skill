@@ -674,17 +674,29 @@ def ensure_sheet_frame(
       }
     }
 
-    if (
-      existingSheets.length === 1 &&
-      (existingSheets[0].name === targetName ||
-        (targetSymbolUuid && existingSheets[0].symbolUuid === targetSymbolUuid))
-    ) {
+    const matchingSheets = existingSheets.filter(
+      s => s.name === targetName || (targetSymbolUuid && s.symbolUuid === targetSymbolUuid)
+    );
+    const staleSheets = existingSheets.filter(s => !matchingSheets.includes(s));
+
+    if (matchingSheets.length >= 1) {
+      // Keep the first matching target sheet frame and clean up any stale/duplicate frames (e.g., leftover A4)
+      const keepSheet = matchingSheets[0];
+      const extraIds = [
+        ...staleSheets.map(s => s.primitiveId),
+        ...matchingSheets.slice(1).map(s => s.primitiveId),
+      ].filter(Boolean);
+      if (extraIds.length > 0) {
+        await eda.sch_PrimitiveComponent.delete(extraIds);
+        await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 });
+      }
       return {
         ok: true,
-        action: 'kept',
+        action: extraIds.length > 0 ? 'cleaned_stale' : 'kept',
         sheetSize: sheetProfile.size,
         symbolName: targetName,
-        primitiveId: existingSheets[0].primitiveId,
+        removedIds: extraIds,
+        primitiveId: keepSheet.primitiveId,
       };
     }
 

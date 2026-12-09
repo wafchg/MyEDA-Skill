@@ -21,6 +21,13 @@ from typing import Any, Dict, List, Optional, Tuple
 EPS = 1e-4
 _GND_NETS = {"GND", "AGND", "DGND", "PGND", "VSS", "GND_REF", "GNDA", "GNDD"}
 _HIGH_SPEED_PAT = re.compile(r"(?:DDR|HDMI|MIPI|RGMII|RMII|ETH_|USB_D[PN]|PCIE|LVDS|SDIO)", re.I)
+_RST_NET_PAT = re.compile(r"^(?:N?RST|RESET|N?RESET|MCU_RST|SYS_RST)$", re.I)
+_XTAL_NET_PAT = re.compile(r"(?:XTAL|OSC|HSE|LSE|XIN|XOUT)", re.I)
+_EDGE_CONN_PAT = re.compile(r"(?:TYPE-?C|USB|MICRO-?USB|MINI-?USB|KF301|TERMINAL|DC-?JACK|RJ45|SD_?CARD|TF_?CARD|HDMI)", re.I)
+_HEADER_PAT = re.compile(r"(?:HDR-|HEADER|PINHEADER|FEMALE-?HEADER|排针|排母)", re.I)
+_SWITCH_PAT = re.compile(r"(?:SW-|SWITCH|TACT|KEY|BUTTON|SS-)", re.I)
+_SLIDE_SW_PAT = re.compile(r"(?:SS-|SLIDE|TOGGLE|MSK|拨动)", re.I)
+_CRYSTAL_PAT = re.compile(r"(?:CRYSTAL|XTAL|OSC|HC-?49|SMD-?3225|SMD-?5032)", re.I)
 
 
 def decide_layer_count(
@@ -104,6 +111,74 @@ def _transform_component_bbox(
     }
 
 
+def _transform_component_pads(
+    truth_comp: Dict[str, Any],
+    target_x: float,
+    target_y: float,
+    target_rot: float,
+) -> List[Dict[str, Any]]:
+    """Transform each pad's local coordinate from truth rotation to target (x, y, rotation) in mm."""
+    orig_rot = float(truth_comp.get("rotation") or 0.0)
+    delta_rot = float(target_rot) - orig_rot
+    out: List[Dict[str, Any]] = []
+    for p in truth_comp.get("pads") or []:
+        lx = float(p.get("localX", 0.0))
+        ly = float(p.get("localY", 0.0))
+        rx, ry = _rotate_point(lx, ly, delta_rot)
+        out.append({
+            "padNumber": str(p.get("padNumber") or ""),
+            "net": str(p.get("net") or "").strip(),
+            "layer": int(p.get("layer") or 1),
+            "x": round(target_x + rx, 4),
+            "y": round(target_y + ry, 4),
+        })
+    return out
+
+
+def _estimate_component_height_mm(item: Dict[str, Any]) -> float:
+    """Conservative component height estimate (mm) for 2.5D mechanical keepout interference checks."""
+    if item.get("heightMm") is not None:
+        return float(item["heightMm"])
+    fp = f"{item.get('footprintName', '')} {item.get('name', '')}".upper()
+    des = str(item.get("designator") or "").upper()
+    if item.get("isThroughHole") or _HEADER_PAT.search(fp) or re.match(r"^(?:H|J|P)\d+", des):
+        return 8.5
+    if _SLIDE_SW_PAT.search(fp):
+        return 5.0
+    if _SWITCH_PAT.search(fp) or re.match(r"^(?:SW|KEY)\d+", des):
+        return 4.3
+    if _EDGE_CONN_PAT.search(fp) or des.startswith("USB"):
+        return 3.5
+    if "ELECTRO" in fp or "CAP-TH" in fp or "SMD_D" in fp:
+        return 8.0
+    if _CRYSTAL_PAT.search(fp) or re.match(r"^(?:Y|X)\d+", des):
+        return 3.5
+    if "SOT-223" in fp or "TO-252" in fp:
+        return 1.8
+    if "LQFP" in fp or "QFN" in fp or "SOIC" in fp or "SOP" in fp or "TSSOP" in fp:
+        return 1.6
+    if "LED" in fp or des.startswith("LED"):
+        return 1.1
+    return 1.0  # Standard 0402/0603/0805/1206 SMD passives
+
+
+def _nearest_board_edge(
+    bbox: Dict[str, float],
+    b_min_x: float,
+    b_max_x: float,
+    b_min_y: float,
+    b_max_y: float,
+) -> Tuple[str, float]:
+    dists = {
+        "left": max(0.0, bbox["minX"] - b_min_x),
+        "right": max(0.0, b_max_x - bbox["maxX"]),
+        "bottom": max(0.0, bbox["minY"] - b_min_y),
+        "top": max(0.0, b_max_y - bbox["maxY"]),
+    }
+    edge = min(dists, key=lambda k: dists[k])
+    return edge, round(dists[edge], 3)
+
+
 def _bbox_overlap(a: Dict[str, float], b: Dict[str, float], margin: float = 0.0) -> bool:
     return (
         a["minX"] < b["maxX"] + margin - EPS
@@ -133,6 +208,27 @@ def _is_power_net(net: str) -> bool:
         nu.startswith(("VCC", "VDD", "AVDD", "DVDD", "VBUS", "VIN", "VOUT", "VBAT", "VSYS", "+"))
         or bool(re.match(r"^(?:\d+(?:\.\d+)?V\d*|V\d+(?:\.\d+)?)$", nu))
     )
+
+
+def _parse_capacitance_pf(text: str) -> Optional[float]:
+    """Parse capacitance value string (e.g. '10uF', '100nF', '4.7uF', '47pF', '0.1uF') into picofarads (pF)."""
+    if not text:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(p|n|u|µ|μ|m)?\s*f\b", str(text), re.I)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    mult = {
+        "p": 1.0,
+        "n": 1e3,
+        "u": 1e6,
+        "µ": 1e6,
+        "μ": 1e6,
+        "m": 1e9,
+        "": 1e12,
+    }.get(unit, 1.0)
+    return val * mult
 
 
 def resolve_board_and_holes(
@@ -287,10 +383,12 @@ def lint_pcb_layout(
             })
 
         bbox = _transform_component_bbox(t_comp, x, y, rot)
+        world_pads = _transform_component_pads(t_comp, x, y, rot)
         item = {
             "designator": des,
             "primitiveId": t_comp.get("primitiveId"),
             "name": t_comp.get("name", ""),
+            "value": str(pl.get("value") or t_comp.get("value") or t_comp.get("name") or "").strip(),
             "footprintName": t_comp.get("footprintName", ""),
             "x": x,
             "y": y,
@@ -298,8 +396,13 @@ def lint_pcb_layout(
             "layer": layer_id,
             "isThroughHole": bool(t_comp.get("isThroughHole", False)),
             "edgeConnector": bool(pl.get("edgeConnector", False)),
+            "internalHeader": bool(pl.get("internalHeader", False)),
+            "isResetKey": bool(pl.get("isResetKey", False)),
+            "facing": str(pl.get("facing") or "").strip().lower() or None,
+            "group": str(pl.get("group") or "").strip().lower() or None,
+            "heightMm": pl.get("heightMm"),
             "bbox": bbox,
-            "pads": t_comp.get("pads") or [],
+            "pads": world_pads,
         }
         placed_map[des] = item
         resolved.append(item)
@@ -320,26 +423,70 @@ def lint_pcb_layout(
         board_override=board_override,
     )
 
-    # 1. Board outline containment check
+    # 1. Board outline containment check (supports controlled overhang on outward edge of external connectors)
     b_min_x, b_max_x = board["x"], board["x"] + board["width"]
     b_min_y, b_max_y = board["y"], board["y"] + board["height"]
     for r in resolved:
         bb = r["bbox"]
-        edge_margin = 0.0 if r["edgeConnector"] else 1.0
-        if (
-            bb["minX"] < b_min_x + edge_margin - EPS
-            or bb["maxX"] > b_max_x - edge_margin + EPS
-            or bb["minY"] < b_min_y + edge_margin - EPS
-            or bb["maxY"] > b_max_y - edge_margin + EPS
-        ):
-            errors.append({
-                "code": "COMPONENT_OUT_OF_BOARD",
-                "message": (
-                    f"Component '{r['designator']}' bbox {bb} violates board outline "
-                    f"[{b_min_x},{b_max_x}]x[{b_min_y},{b_max_y}] (edge margin {edge_margin}mm)."
-                ),
-                "designator": r["designator"],
-            })
+        fp_text = f"{r['footprintName']} {r['name']}"
+        is_ext_conn = bool(_EDGE_CONN_PAT.search(fp_text) or r["designator"].upper().startswith("USB"))
+        facing = r.get("facing")
+
+        if r["edgeConnector"] and is_ext_conn and facing in ("left", "right", "top", "bottom"):
+            # Outward socket edge may overhang up to 2.0mm beyond board outline,
+            # while ALL copper pads must remain strictly inside the board (>= 0.35mm from board edge)!
+            max_overhang = 2.0
+            min_x_lim = b_min_x - max_overhang if facing == "left" else b_min_x + 0.35
+            max_x_lim = b_max_x + max_overhang if facing == "right" else b_max_x - 0.35
+            min_y_lim = b_min_y - max_overhang if facing == "bottom" else b_min_y + 0.35
+            max_y_lim = b_max_y + max_overhang if facing == "top" else b_max_y - 0.35
+            if (
+                bb["minX"] < min_x_lim - EPS
+                or bb["maxX"] > max_x_lim + EPS
+                or bb["minY"] < min_y_lim - EPS
+                or bb["maxY"] > max_y_lim + EPS
+            ):
+                errors.append({
+                    "code": "COMPONENT_OUT_OF_BOARD",
+                    "message": (
+                        f"Connector '{r['designator']}' bbox {bb} exceeds allowed board outline / "
+                        f"{max_overhang}mm outward overhang on '{facing}' edge."
+                    ),
+                    "designator": r["designator"],
+                })
+            # Verify every copper pad stays safely inside board (>= 0.35mm) so DRC Safe Spacing never fails
+            for p in r["pads"]:
+                if (
+                    p["x"] < b_min_x + 0.35 - EPS
+                    or p["x"] > b_max_x - 0.35 + EPS
+                    or p["y"] < b_min_y + 0.35 - EPS
+                    or p["y"] > b_max_y - 0.35 + EPS
+                ):
+                    errors.append({
+                        "code": "COMPONENT_OUT_OF_BOARD",
+                        "message": (
+                            f"Connector '{r['designator']}' pad {p['padNumber']} at ({p['x']},{p['y']}) "
+                            f"is too close to / outside board edge (keep pads >= 0.35mm inside board)."
+                        ),
+                        "designator": r["designator"],
+                    })
+                    break
+        else:
+            edge_margin = 0.35 if r["edgeConnector"] else 1.0
+            if (
+                bb["minX"] < b_min_x + edge_margin - EPS
+                or bb["maxX"] > b_max_x - edge_margin + EPS
+                or bb["minY"] < b_min_y + edge_margin - EPS
+                or bb["maxY"] > b_max_y - edge_margin + EPS
+            ):
+                errors.append({
+                    "code": "COMPONENT_OUT_OF_BOARD",
+                    "message": (
+                        f"Component '{r['designator']}' bbox {bb} violates board outline "
+                        f"[{b_min_x},{b_max_x}]x[{b_min_y},{b_max_y}] (edge margin {edge_margin}mm)."
+                    ),
+                    "designator": r["designator"],
+                })
 
     # 2. Component-to-component physical collision & clearance check
     for i in range(len(resolved)):
@@ -419,6 +566,363 @@ def lint_pcb_layout(
                 "distanceMm": round(dist_ic, 2),
             })
 
+    # R1 & R2. Edge placement (headers, non-reset keys/switches, external connectors) & outward facing check
+    for r in resolved:
+        des = r["designator"]
+        fp_text = f"{r['footprintName']} {r['name']}"
+        bb = r["bbox"]
+        bw = bb["maxX"] - bb["minX"]
+        bh = bb["maxY"] - bb["minY"]
+        near_edge, edge_dist = _nearest_board_edge(bb, b_min_x, b_max_x, b_min_y, b_max_y)
+        pad_nets = [p["net"] for p in r["pads"] if p["net"]]
+
+        is_ext_conn = bool(_EDGE_CONN_PAT.search(fp_text) or des.upper().startswith("USB"))
+        is_header = bool((_HEADER_PAT.search(fp_text) or re.match(r"^(?:H|J|P)\d+", des, re.I)) and not is_ext_conn)
+        is_switch = bool(_SWITCH_PAT.search(fp_text) or re.match(r"^(?:SW|KEY)\d+", des, re.I))
+        is_reset_key = is_switch and (r["isResetKey"] or any(_RST_NET_PAT.match(n) for n in pad_nets))
+        is_slide_sw = is_switch and bool(_SLIDE_SW_PAT.search(fp_text) or len(r["pads"]) >= 5)
+
+        if is_ext_conn:
+            if edge_dist > 1.5:
+                errors.append({
+                    "code": "EDGE_PLACEMENT_VIOLATION",
+                    "message": (
+                        f"External connector '{des}' ({r['footprintName']}) is {edge_dist:.2f}mm from nearest "
+                        f"board edge '{near_edge}' (> 1.5mm). Place external connectors flush along the board edge."
+                    ),
+                    "designator": des,
+                    "nearestEdge": near_edge,
+                    "edgeDistMm": edge_dist,
+                })
+            # Outward facing check via signal-pad centroid vs footprint center (pads sit inboard, opening faces out)
+            if r["facing"] and r["facing"] != near_edge:
+                errors.append({
+                    "code": "CONNECTOR_FACING_INWARD",
+                    "message": (
+                        f"Connector '{des}' declares facing='{r['facing']}', but its nearest board edge is '{near_edge}'."
+                    ),
+                    "designator": des,
+                })
+            sig_pads = [p for p in r["pads"] if p["net"] and p["net"].upper() not in _GND_NETS]
+            if len(sig_pads) >= 2:
+                pad_cx = sum(p["x"] for p in sig_pads) / len(sig_pads)
+                pad_cy = sum(p["y"] for p in sig_pads) / len(sig_pads)
+                box_cx = (bb["minX"] + bb["maxX"]) / 2.0
+                box_cy = (bb["minY"] + bb["maxY"]) / 2.0
+                inward_ok = True
+                if near_edge == "left" and (pad_cx - box_cx) < -0.4:
+                    inward_ok = False
+                elif near_edge == "right" and (pad_cx - box_cx) > 0.4:
+                    inward_ok = False
+                elif near_edge == "bottom" and (pad_cy - box_cy) < -0.4:
+                    inward_ok = False
+                elif near_edge == "top" and (pad_cy - box_cy) > 0.4:
+                    inward_ok = False
+                if not inward_ok:
+                    errors.append({
+                        "code": "CONNECTOR_FACING_INWARD",
+                        "message": (
+                            f"Connector '{des}' ({r['footprintName']}) on '{near_edge}' edge appears rotated inward "
+                            f"(signal pads sit closer to board edge than body center). Rotate '{des}' by 180 deg so the socket faces outward!"
+                        ),
+                        "designator": des,
+                        "nearestEdge": near_edge,
+                    })
+
+        elif is_switch and not is_reset_key:
+            max_sw_dist = 2.5 if is_slide_sw else 4.5
+            if edge_dist > max_sw_dist:
+                errors.append({
+                    "code": "EDGE_PLACEMENT_VIOLATION",
+                    "message": (
+                        f"User switch/key '{des}' is {edge_dist:.2f}mm from nearest edge '{near_edge}' "
+                        f"(> {max_sw_dist}mm). Place non-reset switches/keys near the board edge for easy access."
+                    ),
+                    "designator": des,
+                    "nearestEdge": near_edge,
+                    "edgeDistMm": edge_dist,
+                })
+
+        elif is_header and not r["internalHeader"] and len(r["pads"]) >= 6:
+            if edge_dist > 3.5:
+                errors.append({
+                    "code": "EDGE_PLACEMENT_VIOLATION",
+                    "message": (
+                        f"Main pin header '{des}' ({len(r['pads'])}P) is {edge_dist:.2f}mm from nearest edge "
+                        f"'{near_edge}' (> 3.5mm). Place main headers along the outer board edge."
+                    ),
+                    "designator": des,
+                    "nearestEdge": near_edge,
+                    "edgeDistMm": edge_dist,
+                })
+            # Main header long axis should run parallel to at least one adjacent board edge (within 3.5mm)
+            adj_edges = {
+                "left": max(0.0, bb["minX"] - b_min_x),
+                "right": max(0.0, b_max_x - bb["maxX"]),
+                "bottom": max(0.0, bb["minY"] - b_min_y),
+                "top": max(0.0, b_max_y - bb["maxY"]),
+            }
+            parallel_ok = any(
+                d <= 3.5 and ((e in ("top", "bottom") and bw >= bh) or (e in ("left", "right") and bh >= bw))
+                for e, d in adj_edges.items()
+            )
+            if not parallel_ok:
+                errors.append({
+                    "code": "EDGE_PLACEMENT_VIOLATION",
+                    "message": (
+                        f"Main pin header '{des}' ({bw:.1f}x{bh:.1f}mm) is perpendicular to its nearest edge '{near_edge}'. "
+                        f"Rotate '{des}' so its long axis runs parallel to the '{near_edge}' edge."
+                    ),
+                    "designator": des,
+                    "nearestEdge": near_edge,
+                })
+
+    # R3. Crystal & load capacitors must sit tight against MCU XTAL/OSC pins (topology-based, works even with anonymous $1N* nets!)
+    xtal_comps = [
+        r for r in resolved
+        if (_CRYSTAL_PAT.search(f"{r['footprintName']} {r['name']}") or re.match(r"^(?:Y|X)\d+", r["designator"], re.I))
+        and any(p["net"] and p["net"].upper() not in _GND_NETS for p in r["pads"])
+    ]
+    for xt in xtal_comps:
+        xt_pads = [p for p in xt["pads"] if p["net"] and p["net"].upper() not in _GND_NETS]
+        xt_nets = {p["net"].upper() for p in xt_pads}
+        # Find MCU sharing XTAL nets
+        target_mcus = [
+            ic for ic in ics
+            if len(ic["pads"]) >= 8
+            and any(p["net"].upper() in xt_nets for p in ic["pads"] if p["net"])
+        ]
+        if target_mcus:
+            mcu = target_mcus[0]
+            pair_dists = []
+            for xp in xt_pads:
+                m_pads = [mp for mp in mcu["pads"] if mp["net"].upper() == xp["net"].upper()]
+                if m_pads:
+                    pair_dists.append(min(math.hypot(xp["x"] - mp["x"], xp["y"] - mp["y"]) for mp in m_pads))
+            if pair_dists:
+                max_pad_dist = max(pair_dists)
+                if max_pad_dist > 10.5:
+                    errors.append({
+                        "code": "CRYSTAL_TOO_FAR_FROM_MCU",
+                        "message": (
+                            f"Crystal '{xt['designator']}' pad-to-MCU XTAL pin distance is {max_pad_dist:.1f}mm "
+                            f"(> 10.5mm limit from '{mcu['designator']}'). Place crystal directly beside MCU XTAL pins."
+                        ),
+                        "designator": xt["designator"],
+                        "mcuDesignator": mcu["designator"],
+                        "distanceMm": round(max_pad_dist, 2),
+                    })
+        # Check load capacitors on the same XTAL nets
+        for r in resolved:
+            if r is xt or len(r["pads"]) != 2 or not re.match(r"^E?C\d+", r["designator"], re.I):
+                continue
+            r_nets = {p["net"].upper() for p in r["pads"] if p["net"]}
+            if r_nets & xt_nets:
+                d_cap = _bbox_distance(r["bbox"], xt["bbox"])
+                if d_cap > 5.0:
+                    errors.append({
+                        "code": "CRYSTAL_TOO_FAR_FROM_MCU",
+                        "message": (
+                            f"Crystal load cap '{r['designator']}' is {d_cap:.1f}mm from crystal '{xt['designator']}' "
+                            f"(> 5.0mm). Move '{r['designator']}' right next to '{xt['designator']}'."
+                        ),
+                        "designator": r["designator"],
+                        "crystalDesignator": xt["designator"],
+                        "distanceMm": round(d_cap, 2),
+                    })
+
+    # R4. Modular power-section clustering check (when placements carry group='power')
+    power_members = [r for r in resolved if r.get("group") == "power"]
+    if len(power_members) >= 3:
+        p_min_x = min(r["bbox"]["minX"] for r in power_members)
+        p_max_x = max(r["bbox"]["maxX"] for r in power_members)
+        p_min_y = min(r["bbox"]["minY"] for r in power_members)
+        p_max_y = max(r["bbox"]["maxY"] for r in power_members)
+        if (p_max_x - p_min_x) > board["width"] * 0.72 and (p_max_y - p_min_y) > board["height"] * 0.72:
+            errors.append({
+                "code": "MODULE_LAYOUT_VIOLATION",
+                "message": (
+                    f"Power module spans {p_max_x - p_min_x:.1f}x{p_max_y - p_min_y:.1f}mm across >72% of board "
+                    f"({board['width']}x{board['height']}mm). Cluster power parts cleanly on one side of the board."
+                ),
+                "group": "power",
+            })
+        power_ics = [r for r in power_members if re.match(r"^U\d+", r["designator"], re.I)]
+        if power_ics:
+            for r in power_members:
+                if len(r["pads"]) == 2 and re.match(r"^E?C\d+", r["designator"], re.I):
+                    d_pic = min(_bbox_distance(r["bbox"], pic["bbox"]) for pic in power_ics)
+                    if d_pic > 4.5:
+                        errors.append({
+                            "code": "MODULE_LAYOUT_VIOLATION",
+                            "message": (
+                                f"Power filter cap '{r['designator']}' is {d_pic:.1f}mm from power IC "
+                                f"'{power_ics[0]['designator']}' (> 4.5mm). Place LDO/DCDC input & output caps tightly beside the regulator pins."
+                            ),
+                            "designator": r["designator"],
+                            "group": "power",
+                        })
+
+    # R6. Aesthetic symmetry: matching opposite-edge main headers must align & stay centered
+    main_headers_by_edge: Dict[str, List[Dict[str, Any]]] = {"top": [], "bottom": [], "left": [], "right": []}
+    user_tact_keys: List[Dict[str, Any]] = []
+    for r in resolved:
+        des = r["designator"]
+        fp_text = f"{r['footprintName']} {r['name']}"
+        pad_nets = [p["net"] for p in r["pads"] if p["net"]]
+        is_ext_conn = bool(_EDGE_CONN_PAT.search(fp_text) or des.upper().startswith("USB"))
+        is_header = bool((_HEADER_PAT.search(fp_text) or re.match(r"^(?:H|J|P)\d+", des, re.I)) and not is_ext_conn)
+        is_switch = bool(_SWITCH_PAT.search(fp_text) or re.match(r"^(?:SW|KEY)\d+", des, re.I))
+        is_reset_key = is_switch and (r["isResetKey"] or any(_RST_NET_PAT.match(n) for n in pad_nets))
+        is_slide_sw = is_switch and bool(_SLIDE_SW_PAT.search(fp_text) or len(r["pads"]) >= 5)
+
+        if is_header and not r["internalHeader"] and len(r["pads"]) >= 6:
+            near_e, e_dist = _nearest_board_edge(r["bbox"], b_min_x, b_max_x, b_min_y, b_max_y)
+            if e_dist <= 3.5:
+                main_headers_by_edge[near_e].append(r)
+        if is_switch and not is_reset_key and not is_slide_sw:
+            user_tact_keys.append(r)
+
+    b_cx = (b_min_x + b_max_x) / 2.0
+    b_cy = (b_min_y + b_max_y) / 2.0
+    for e_a, e_b, axis in (("top", "bottom", "x"), ("left", "right", "y")):
+        if len(main_headers_by_edge[e_a]) == 1 and len(main_headers_by_edge[e_b]) == 1:
+            ha, hb = main_headers_by_edge[e_a][0], main_headers_by_edge[e_b][0]
+            if len(ha["pads"]) == len(hb["pads"]):
+                ca = (ha["bbox"]["minX"] + ha["bbox"]["maxX"]) / 2.0 if axis == "x" else (ha["bbox"]["minY"] + ha["bbox"]["maxY"]) / 2.0
+                cb = (hb["bbox"]["minX"] + hb["bbox"]["maxX"]) / 2.0 if axis == "x" else (hb["bbox"]["minY"] + hb["bbox"]["maxY"]) / 2.0
+                if abs(ca - cb) > 0.6:
+                    errors.append({
+                        "code": "ASYMMETRIC_MAIN_HEADERS",
+                        "message": (
+                            f"Opposite-edge matching headers '{ha['designator']}' ({e_a}) and '{hb['designator']}' ({e_b}) "
+                            f"are misaligned along {axis} ({ca:.2f} vs {cb:.2f}mm, >0.6mm). Align them symmetrically."
+                        ),
+                        "designators": [ha["designator"], hb["designator"]],
+                    })
+                board_center = b_cx if axis == "x" else b_cy
+                board_span = board["width"] if axis == "x" else board["height"]
+                avg_c = (ca + cb) / 2.0
+                if abs(avg_c - board_center) > board_span * 0.12:
+                    errors.append({
+                        "code": "ASYMMETRIC_MAIN_HEADERS",
+                        "message": (
+                            f"Matching main headers '{ha['designator']}' & '{hb['designator']}' are off-center "
+                            f"along {axis} (avg {avg_c:.1f}mm vs board center {board_center:.1f}mm, >12% offset). "
+                            f"Center them symmetrically on the board."
+                        ),
+                        "designators": [ha["designator"], hb["designator"]],
+                    })
+
+    # R7. Aesthetic grouping: >=2 non-reset user tactile keys must be grouped side-by-side & aligned
+    if len(user_tact_keys) >= 2:
+        for ki in range(len(user_tact_keys)):
+            ka = user_tact_keys[ki]
+            others = [user_tact_keys[kj] for kj in range(len(user_tact_keys)) if kj != ki]
+            nearest_k = min(others, key=lambda kb: math.hypot(ka["x"] - kb["x"], ka["y"] - kb["y"]))
+            dist_k = math.hypot(ka["x"] - nearest_k["x"], ka["y"] - nearest_k["y"])
+            aligned_k = abs(ka["x"] - nearest_k["x"]) <= 0.6 or abs(ka["y"] - nearest_k["y"]) <= 0.6
+            same_rot = (int(round(ka["rotation"])) % 180) == (int(round(nearest_k["rotation"])) % 180)
+            if dist_k > 12.0 or not aligned_k or not same_rot:
+                errors.append({
+                    "code": "SCATTERED_USER_KEYS",
+                    "message": (
+                        f"User keys '{ka['designator']}' and '{nearest_k['designator']}' should be grouped "
+                        f"side-by-side & aligned (dist={dist_k:.1f}mm, aligned={aligned_k}, sameRot={same_rot}). "
+                        f"Place non-reset user keys together neatly along one edge."
+                    ),
+                    "designators": [ka["designator"], nearest_k["designator"]],
+                })
+                break
+
+    # R8. Power filter cap ordering ("big outside, small closest to IC pin" — 先大后小)
+    for ic in ics:
+        ic_pwr_pads_by_net: Dict[str, List[Dict[str, Any]]] = {}
+        for p in ic["pads"]:
+            if p["net"] and _is_power_net(p["net"]):
+                ic_pwr_pads_by_net.setdefault(p["net"].upper(), []).append(p)
+        for pnet, ic_pads in ic_pwr_pads_by_net.items():
+            # Find nearby filter caps (within 10mm of this IC) connected between pnet and GND
+            rail_caps: List[Tuple[float, float, Dict[str, Any]]] = []
+            for r in resolved:
+                if len(r["pads"]) != 2 or not re.match(r"^E?C\d+", r["designator"], re.I):
+                    continue
+                if _bbox_distance(r["bbox"], ic["bbox"]) > 10.0:
+                    continue
+                cap_pf = _parse_capacitance_pf(r.get("value", ""))
+                if cap_pf is None:
+                    continue
+                p_net_pad = next((p for p in r["pads"] if p["net"].upper() == pnet), None)
+                has_gnd = any(p["net"].upper() in _GND_NETS for p in r["pads"])
+                if not (p_net_pad and has_gnd):
+                    continue
+                d_pad = min(math.hypot(p_net_pad["x"] - ip["x"], p_net_pad["y"] - ip["y"]) for ip in ic_pads)
+                rail_caps.append((cap_pf, d_pad, r))
+            if len(rail_caps) < 2:
+                continue
+            for ci in range(len(rail_caps)):
+                for cj in range(len(rail_caps)):
+                    cap_small, d_small, r_small = rail_caps[ci]
+                    cap_big, d_big, r_big = rail_caps[cj]
+                    if cap_big >= cap_small * 5.0 and d_small > d_big + 0.5:
+                        errors.append({
+                            "code": "FILTER_CAP_ORDER_REVERSED",
+                            "message": (
+                                f"On '{ic['designator']}' rail '{pnet}', smaller high-frequency cap "
+                                f"'{r_small['designator']}' ({r_small['value']}, {d_small:.1f}mm from pin) is farther "
+                                f"than larger bulk cap '{r_big['designator']}' ({r_big['value']}, {d_big:.1f}mm). "
+                                f"Follow 'big outside, small closest to pin' (先大后小): swap '{r_small['designator']}' closer to '{ic['designator']}'."
+                            ),
+                            "icDesignator": ic["designator"],
+                            "net": pnet,
+                            "smallCap": r_small["designator"],
+                            "bigCap": r_big["designator"],
+                        })
+
+    # R5. 2.5D Mechanical interference & keepout zones (plug-in screens, daughterboards, heatsinks)
+    for kz_idx, kz in enumerate(spec.get("mechanicalKeepouts") or []):
+        owner = str(kz.get("owner") or "").strip()
+        style = str(kz.get("mountStyle") or "over_board").strip().lower()
+        kbb = kz.get("bbox")
+        if style == "overhang_out" and owner in placed_map:
+            ow = placed_map[owner]
+            near_edge, edge_dist = _nearest_board_edge(ow["bbox"], b_min_x, b_max_x, b_min_y, b_max_y)
+            if edge_dist > 3.5:
+                errors.append({
+                    "code": "MECHANICAL_INTERFERENCE",
+                    "message": (
+                        f"Overhang module socket '{owner}' (mountStyle=overhang_out) is {edge_dist:.1f}mm "
+                        f"from edge '{near_edge}' (> 3.5mm). Move it to the board edge so the module can extend outward."
+                    ),
+                    "owner": owner,
+                })
+        if not isinstance(kbb, dict):
+            continue
+        kz_box = {
+            "minX": float(kbb["minX"]),
+            "minY": float(kbb["minY"]),
+            "maxX": float(kbb["maxX"]),
+            "maxY": float(kbb["maxY"]),
+        }
+        max_h = 0.0 if style == "flush_embedded" else float(kz.get("maxAllowedHeightMm", 2.0))
+        for r in resolved:
+            if r["designator"] == owner:
+                continue
+            if _bbox_overlap(r["bbox"], kz_box, margin=0.0):
+                comp_h = _estimate_component_height_mm(r)
+                if max_h <= 0.0 or comp_h > max_h + EPS:
+                    errors.append({
+                        "code": "MECHANICAL_INTERFERENCE",
+                        "message": (
+                            f"Component '{r['designator']}' (est. height {comp_h:.1f}mm) collides with "
+                            f"'{owner or f'keepout[{kz_idx}]'}' ({style}, maxAllowedHeight={max_h:.1f}mm)!"
+                        ),
+                        "designator": r["designator"],
+                        "owner": owner,
+                        "componentHeightMm": comp_h,
+                        "maxAllowedHeightMm": max_h,
+                    })
+
     # 5. Board area utilization & Manhattan ratline length estimate
     board_area = max(1.0, board["width"] * board["height"])
     comp_area = sum(
@@ -426,7 +930,20 @@ def lint_pcb_layout(
         for r in resolved
     )
     util_ratio = comp_area / board_area
-    if board["mode"] == "auto" and util_ratio < 0.12 and len(resolved) >= 5:
+    # Hard gate against oversized / overly sparse auto-sized boards (>=8 components, area >= 1000mm^2)
+    if board["mode"] == "auto" and len(resolved) >= 8 and board_area >= 1000.0 and util_ratio < 0.30:
+        target_area = comp_area / 0.42
+        errors.append({
+            "code": "BOARD_LAYOUT_TOO_SPARSE",
+            "message": (
+                f"Auto-sized board {board['width']}x{board['height']}mm ({board_area:.0f}mm^2) is too sparse: "
+                f"footprint utilization is only {util_ratio * 100:.1f}% (< 30% minimum; total footprint area {comp_area:.0f}mm^2). "
+                f"Tighten component spacing and eliminate wasted margins (target board area ~{target_area:.0f}mm^2)."
+            ),
+            "utilization": round(util_ratio, 3),
+            "targetAreaMm2": round(target_area, 0),
+        })
+    elif util_ratio < 0.25 and len(resolved) >= 5:
         warnings.append({
             "code": "BOARD_LAYOUT_TOO_SPARSE",
             "message": (

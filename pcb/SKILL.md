@@ -19,9 +19,16 @@ description: MyEDA PCB 模块（当前阶段：源头强绑定原生同步 + 物
 4. **先紧凑布局 → 再自适应板框（3mm 圆角 + 四角 M3 定位孔）**：
    - 用户指定板框尺寸时强制锁定；未指定时先按功能模块紧凑摆好器件，脚本自动推导最小 5mm 对齐的 **3mm 圆角矩形板框**。
    - 若原理图未画定位孔器件（如 `H1~H4`），脚本默认自动在四角生成 **4 个原生 M3 非金属化机械孔（NPTH 3.2mm）**，不污染 BOM、重跑 `importChanges` 不报错；若原理图已画定位孔器件，则直接摆放它们、不重复打孔。
-5. **双重防重合保障**：
-   - 写前：`pcb_lint_layout.py` 基于嘉立创真实 `getPrimitivesBBox()` 拦截封装物理碰撞、装配间隙不足（< 0.35mm）、超板框、撞四角 M3 定位孔（6.4mm 螺丝帽禁布区）。
-   - 写后：原生保存 → 嘉立创原生 `pcb_Drc.checkDetailed()`（过滤未布线项，聚焦物理碰撞）→ 高清 2D 布局图视觉复核。
+5. **双重防重合与五大工程布局硬约束（L2 全部 ERROR 阻断）**：
+   - **写前（`pcb_lint_layout.py`）**：
+     - 物理碰撞与空间：真实 `getPrimitivesBBox()` 防重叠与装配间隙 ≥ 0.35mm、超板框、撞四角 M3 定位孔（6.4mm 禁布区）、防虚胖（自动板框利用率 ≥ 30%）；
+     - **R1 接口与人机靠边（`EDGE_PLACEMENT_VIOLATION`）**：主排针/排母（≥6P）须靠板边且平行于板边；非复位按键/拨动开关须靠板边（复位键自动豁免）；
+     - **R2 接口插口朝外（`CONNECTOR_FACING_INWARD`）**：Type-C/端子等基于信号焊盘质心与 `facing` 双重校验，严禁插口朝里装反；
+     - **R3 晶振紧贴 MCU（`CRYSTAL_TOO_FAR_FROM_MCU`）**：晶振焊盘距 MCU `XTAL` 焊盘 ≤ 10.5mm，起振电容距晶振 ≤ 5mm；
+     - **R4 模块化分区（`MODULE_LAYOUT_VIOLATION`）**：电源模块（`group: "power"`）集中于板子一侧，滤波电容紧贴稳压芯片 ≤ 4.5mm；
+     - **R5 2.5D 立体干涉（`MECHANICAL_INTERFERENCE`）**：直插屏幕/子板通过 `mechanicalKeepouts` 声明覆盖方式（`over_board` / `overhang_out` / `flush_embedded`）与净空高度，拦住压死下方高器件；
+     - **R6/R7/R8 美学与先大后小（`ASYMMETRIC_MAIN_HEADERS` / `SCATTERED_USER_KEYS` / `FILTER_CAP_ORDER_REVERSED`）**：对边主排针居中对称、非复位用户按键成组并排、并联滤波电容严格“大容在外、小容最贴芯片引脚”。
+   - **写后**：原生保存 → 嘉立创原生 `pcb_Drc.checkDetailed()`（过滤未布线项，聚焦物理碰撞）→ 高清 2D 布局图视觉复核。
 
 ## 标准执行步骤（两步闭环）
 

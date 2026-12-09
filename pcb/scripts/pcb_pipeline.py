@@ -213,6 +213,7 @@ def main() -> int:
     p_sync.add_argument("--out", required=True, help="Output directory for pcb_truth.json")
     p_sync.add_argument("--layers", type=int, default=None, help="Explicit copper layers (2/4/6); omit for auto (2-layer preferred)")
     p_sync.add_argument("--headless", action="store_true", help="Run headless instead of visible window")
+    p_sync.add_argument("--keep-open", action="store_true", default=True, help="Keep visible window open after completion (default: True)")
     p_sync.add_argument("--close-after", action="store_true", help="Close CLI-opened session window after completion")
 
     p_lay = sub.add_parser("layout", help="L2 Layout Lint + Pulse 2 Write + Native Save + Layout DRC + PNG")
@@ -224,6 +225,7 @@ def main() -> int:
     p_lay.add_argument("--board-size", default=None, help="Explicit board size WxH in mm, e.g. 60x40")
     p_lay.add_argument("--lint-only", action="store_true", help="Run offline L2 layout lint only")
     p_lay.add_argument("--headless", action="store_true", help="Run headless instead of visible window")
+    p_lay.add_argument("--keep-open", action="store_true", default=True, help="Keep visible window open after completion (default: True)")
     p_lay.add_argument("--close-after", action="store_true", help="Close CLI-opened session window after completion")
 
     args = parser.parse_args()
@@ -231,7 +233,7 @@ def main() -> int:
     out_dir = Path(args.out).expanduser().resolve()
     headless = bool(args.headless or env_flag("MYEDA_HEADLESS", False))
     close_after = bool(args.close_after or env_flag("MYEDA_CLOSE_AFTER", False))
-    keep_open = not (close_after or headless)
+    keep_open = False if (close_after or headless) else bool(args.keep_open)
 
     if args.cmd == "sync":
         res = run_sync(proj_path, out_dir, layers=args.layers, headless=headless, keep_open=keep_open)
