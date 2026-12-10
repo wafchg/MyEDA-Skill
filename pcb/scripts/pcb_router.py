@@ -1027,7 +1027,8 @@ class BoardGridRouter:
                     ))
 
         # 落盘前最后一步：首尾焊盘主干一次性对齐到焊盘中心线
-        self._centred_neck_both(tracks, src_pad, dst_pad, nid, width_mil)
+        # 事后主干平移已废弃：它制造 Y 形重叠。出线精度改由"精确中心桩 + A* 轴向 seed"保证。
+        # self._centred_neck_both(...)
 
         # Deduplicate against already-stamped cells for this multi-pad net
         prev_core = set(self.net_core_cells.get(nid, ()))
