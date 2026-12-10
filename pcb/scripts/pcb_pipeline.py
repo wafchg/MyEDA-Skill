@@ -25,7 +25,22 @@ for p in (SCRIPT_DIR, SCH_SCRIPTS):
 
 from eda_client import EdaCliClient, env_flag
 from pcb_lint_layout import decide_layer_count, lint_pcb_layout
-from pcb_ops import apply_pcb_layout, ensure_pcb_from_schematic, pull_pcb_truth, save_pcb_and_audit
+from pcb_ops import (
+    MIL_TO_MM,
+    add_vias_and_rebuild_pour,
+    apply_gnd_copper_pour,
+    apply_pcb_layout,
+    apply_pcb_routing,
+    ensure_pcb_from_schematic,
+    pull_pcb_truth,
+    save_pcb_and_audit,
+)
+from pcb_router import BoardGridRouter
+from pcb_silkscreen import (
+    apply_silkscreen_updates,
+    compute_silkscreen_placements,
+    pull_silkscreen_scene,
+)
 
 
 def run_sync(
@@ -204,6 +219,316 @@ def run_layout(
     return report
 
 
+def _summarize_full_drc(drc_raw: Any) -> Dict[str, Any]:
+    """Summarize final post-routing + post-pour official PCB DRC."""
+    if not isinstance(drc_raw, dict):
+        return {"totalItems": 0, "noConnectionCount": 0, "otherErrorCount": 0, "noConnections": [], "otherErrors": []}
+    items = drc_raw.get("items") or drc_raw.get("errors") or drc_raw.get("violations") or []
+    no_conns = []
+    others = []
+    for it in items if isinstance(items, list) else []:
+        text = json.dumps(it, ensure_ascii=False).lower()
+        if any(k in text for k in ("no connection", "unrouted", "incomplete", "ratline", "未连接", "未布线", "飞线")):
+            no_conns.append(it)
+        else:
+            others.append(it)
+    return {
+        "totalItems": len(items) if isinstance(items, list) else 0,
+        "noConnectionCount": len(no_conns),
+        "otherErrorCount": len(others),
+        "noConnections": no_conns[:40],
+        "otherErrors": others[:40],
+    }
+
+
+def run_route(
+    project_path: Path,
+    out_dir: Path,
+    route_spec_path: Optional[Path] = None,
+    pour_gnd: bool = True,
+    add_stitching: bool = True,
+    headless: bool = False,
+    keep_open: bool = True,
+) -> Dict[str, Any]:
+    """
+    Steps 2~5 End-to-End Routing & Pour Pipeline:
+      1. Pull fresh placed PCB truth (real pad dimensions, nets, board outline)
+      2. Run self-developed 8-dir 45-deg 2-layer A* router (skips GND for copper pour)
+      3. Write tracks & vias atomically -> Step 3: Top/Bottom solid GND pour (preserveSilos=false)
+      4. Step 4: Check DRC for any remaining isolated GND pads -> auto-place rescue GND vias & rebuild pour
+      5. Step 5: Place evenly spaced GND stitching vias (viaType=2) & rebuild pour
+      6. Native save -> Full official PCB DRC -> Post-save high-res 2D PNG screenshot
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    route_spec = json.loads(route_spec_path.read_text(encoding="utf-8")) if route_spec_path else {}
+    client = EdaCliClient()
+    report: Dict[str, Any] = {
+        "projectPath": project_path.as_posix(),
+        "stages": {},
+    }
+
+    with client.session(
+        project_path=project_path,
+        headless=headless,
+        keep_open=keep_open,
+        reuse=True,
+        lock_owner=f"pcb_route:{project_path.stem}",
+    ) as sess:
+        sid = str(sess["sessionId"])
+        report["sessionReused"] = bool(sess.get("reused", False))
+
+        # 1. Resolve current PCB & pull fresh post-layout pad truth
+        pcb_info = client.invoke_js(
+            sid,
+            "const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || []; if (!pcbs.length) throw new Error('NO_PCB'); return pcbs[0];",
+        )
+        pcb_uuid = str(pcb_info["uuid"])
+        truth = pull_pcb_truth(client, sid, pcb_uuid)
+        truth_path = out_dir / "pcb_truth_placed.json"
+        truth_path.write_text(json.dumps(truth, ensure_ascii=False, indent=2), encoding="utf-8")
+        report["truthPath"] = truth_path.as_posix()
+
+        # 2. Offline self-developed PathFinder 8-dir 45-deg routing
+        router = BoardGridRouter(truth, route_spec=route_spec)
+        route_res = router.route_all(max_iterations=int(route_spec.get("maxIterations", 25)))
+        report["stages"]["step2SelfRouter"] = {
+            "ok": route_res["ok"],
+            "totalRoutableNets": route_res["totalRoutableNets"],
+            "routedNets": route_res["routedNets"],
+            "failedNets": route_res["failedNets"],
+            "skippedNets": route_res["skippedNets"],
+            "iterations": route_res.get("iterations", 0),
+            "offlineDrcCount": route_res.get("offlineDrcCount", 0),
+            "trackCount": route_res["trackCount"],
+            "viaCount": route_res["viaCount"],
+            "topTrackLengthMm": route_res.get("topTrackLengthMm", 0.0),
+            "bottomTrackLengthMm": route_res.get("bottomTrackLengthMm", 0.0),
+            "bottomTrackRatio": route_res.get("bottomTrackRatio", 0.0),
+        }
+
+        # 3. Write tracks & vias atomically
+        write_res = apply_pcb_routing(
+            client=client,
+            session_id=sid,
+            pcb_uuid=pcb_uuid,
+            tracks=route_res["tracks"],
+            vias=route_res["vias"],
+            clear_existing=True,
+        )
+        report["stages"]["step2Write"] = write_res
+
+        # 4. Step 3: Top/Bottom solid GND copper pour (auto-remove dead islands)
+        gnd_net = str(route_spec.get("gndNet") or "GND")
+        if pour_gnd:
+            pour_res = apply_gnd_copper_pour(
+                client=client,
+                session_id=sid,
+                pcb_uuid=pcb_uuid,
+                board_outline=router.bo,
+                gnd_net=gnd_net,
+                layers=[1, 2],
+            )
+            report["stages"]["step3GndPour"] = pour_res
+
+            # 5. Step 4: Inspect DRC for any isolated GND pads after pour -> auto rescue via!
+            mid_drc = client.invoke_js(
+                sid,
+                "try { return await eda.pcb_Drc.checkDetailed(); } catch (e) { return { error: String(e?.message || e) }; }",
+                timeout_ms=120000,
+            )
+            mid_sum = _summarize_full_drc(mid_drc)
+            gnd_pad_by_pos = [
+                (p["x"], p["y"])
+                for p in router.all_pads
+                if p["net"].upper() == gnd_net.upper()
+            ]
+            unconn_gnd_pts = []
+            for nc in mid_sum["noConnections"]:
+                pos = nc.get("position") or {}
+                if "x" in pos and "y" in pos:
+                    px_mm = float(pos["x"]) * MIL_TO_MM
+                    py_mm = float(pos["y"]) * MIL_TO_MM
+                    # Match against known GND pads within 0.8mm
+                    for gx, gy in gnd_pad_by_pos:
+                        if abs(gx - px_mm) <= 0.8 and abs(gy - py_mm) <= 0.8:
+                            unconn_gnd_pts.append((gx, gy))
+                            break
+            if unconn_gnd_pts:
+                r_tracks, r_vias = router.generate_rescue_gnd_vias(unconn_gnd_pts, gnd_net=gnd_net)
+                if r_tracks or r_vias:
+                    apply_pcb_routing(client, sid, pcb_uuid, r_tracks, r_vias, clear_existing=False)
+                    client.invoke_js(sid, "await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); return {ok:true};")
+                report["stages"]["step4RescueGnd"] = {
+                    "isolatedGndDetected": len(unconn_gnd_pts),
+                    "rescueTracks": len(r_tracks),
+                    "rescueVias": len(r_vias),
+                }
+            else:
+                report["stages"]["step4RescueGnd"] = {"isolatedGndDetected": 0, "rescueVias": 0}
+
+            # 6. Step 5: GND stitching vias
+            if add_stitching:
+                stitch_vias = router.generate_stitching_vias(
+                    gnd_net=gnd_net,
+                    spacing_mm=float(route_spec.get("stitchingSpacingMm", 8.0)),
+                )
+                stitch_res = add_vias_and_rebuild_pour(client, sid, pcb_uuid, stitch_vias, rebuild_pour=True)
+                report["stages"]["step5StitchingVias"] = {
+                    "stitchingViaCount": len(stitch_vias),
+                    "createdVias": stitch_res.get("createdVias", 0),
+                }
+
+            # 6b. Closed-loop GND island repair: up to 3 rounds (prune orphan vias -> A* to TH GND pads -> re-check DRC)
+            for _repair_round in range(3):
+              post_drc = client.invoke_js(
+                  sid,
+                  "try { return await eda.pcb_Drc.checkDetailed(); } catch (e) { return { error: String(e?.message || e) }; }",
+                  timeout_ms=120000,
+              )
+              post_sum = _summarize_full_drc(post_drc)
+              if not post_sum["noConnections"]:
+                  break
+              orphan_via_ids = [
+                  str(nc["obj1"])
+                  for nc in post_sum["noConnections"]
+                  if nc.get("obj1Type") == "Via" and nc.get("obj1")
+              ]
+              if orphan_via_ids:
+                client.invoke_js(
+                    sid,
+                    f"""
+const ids = {json.dumps(orphan_via_ids)};
+const toDel = [];
+for (const id of ids) {{
+  const v = await eda.pcb_PrimitiveVia.get(id);
+  if (v && v.getState_ViaType && Number(v.getState_ViaType()) === 2) toDel.push(id);
+}}
+if (toDel.length) {{
+  for (const did of toDel) {{
+    try {{ await eda.pcb_PrimitiveVia.delete(did); }} catch (e) {{}}
+  }}
+  await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+}}
+return toDel.length;
+""",
+                )
+              retry_gnd_pts = []
+              for nc in post_sum["noConnections"]:
+                  if nc.get("obj1Type") == "Via":
+                      continue
+                  pos = nc.get("position") or {}
+                  if "x" in pos and "y" in pos:
+                      px_mm = float(pos["x"]) * MIL_TO_MM
+                      py_mm = float(pos["y"]) * MIL_TO_MM
+                      for gx, gy in gnd_pad_by_pos:
+                          if abs(gx - px_mm) <= 0.8 and abs(gy - py_mm) <= 0.8:
+                              retry_gnd_pts.append((gx, gy))
+                              break
+              if not retry_gnd_pts:
+                  break
+              r2_tracks, r2_vias = router.generate_rescue_gnd_vias(
+                  retry_gnd_pts,
+                  gnd_net=gnd_net,
+                  max_radius_mm=5.5,
+                  force_astar=True,
+                  th_only=True,
+              )
+              if not (r2_tracks or r2_vias):
+                  break
+              apply_pcb_routing(client, sid, pcb_uuid, r2_tracks, r2_vias, clear_existing=False)
+              client.invoke_js(sid, "await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); return true;")
+
+        # 7. Final Native Save + Full Official PCB DRC + High-Res 2D PNG Screenshot
+        png_path = out_dir / f"{project_path.stem}_pcb_routed.png"
+        save_res = save_pcb_and_audit(client, sid, pcb_uuid, png_path)
+        final_drc = _summarize_full_drc(save_res.get("drcRaw"))
+        report["stages"]["nativeSave"] = {"ok": save_res["saved"], "saved": save_res["saved"]}
+        report["stages"]["finalDrc"] = final_drc
+        if save_res.get("drcError"):
+            report["stages"]["finalDrc"]["drcError"] = save_res["drcError"]
+        report["stages"]["postSaveScreenshot"] = save_res["screenshot"]
+
+    report["ok"] = bool(
+        route_res["ok"]
+        and save_res["saved"]
+        and final_drc["otherErrorCount"] == 0
+        and final_drc["noConnectionCount"] == 0
+    )
+    return report
+
+
+def run_silkscreen(
+    project_path: Path,
+    out_dir: Path,
+    font_mil: float = 36.0,
+    min_font_mil: float = 32.0,
+    line_width_mil: float = 6.0,
+    headless: bool = False,
+    keep_open: bool = True,
+) -> Dict[str, Any]:
+    """
+    Step 6 Standalone Silkscreen Organizer:
+    ONLY moves/rotates/resizes visible Designator attributes — NEVER moves any component footprint,
+    routing track, via, or copper pour!
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    client = EdaCliClient()
+    report: Dict[str, Any] = {
+        "projectPath": project_path.as_posix(),
+        "stages": {},
+    }
+
+    with client.session(
+        project_path=project_path,
+        headless=headless,
+        keep_open=keep_open,
+        reuse=True,
+        lock_owner=f"pcb_silkscreen:{project_path.stem}",
+    ) as sess:
+        sid = str(sess["sessionId"])
+        report["sessionReused"] = bool(sess.get("reused", False))
+
+        pcb_info = client.invoke_js(
+            sid,
+            "const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || []; if (!pcbs.length) throw new Error('NO_PCB'); return pcbs[0];",
+        )
+        pcb_uuid = str(pcb_info["uuid"])
+        truth = pull_pcb_truth(client, sid, pcb_uuid)
+        scene = pull_silkscreen_scene(client, sid, pcb_uuid, pcb_truth=truth)
+        plan = compute_silkscreen_placements(
+            scene,
+            preferred_font_mil=font_mil,
+            min_font_mil=min_font_mil,
+            line_width_mil=line_width_mil,
+        )
+        report["stages"]["silkscreenPlan"] = {
+            "ok": plan["ok"],
+            "totalDesignators": plan["totalDesignators"],
+            "updatedCount": plan["updatedCount"],
+            "zeroOverlapCount": plan["zeroOverlapCount"],
+            "unresolved": plan["unresolved"],
+        }
+
+        apply_res = apply_silkscreen_updates(client, sid, pcb_uuid, plan["updates"])
+        report["stages"]["silkscreenWrite"] = apply_res
+
+        png_path = out_dir / f"{project_path.stem}_pcb_silkscreen.png"
+        save_res = save_pcb_and_audit(client, sid, pcb_uuid, png_path)
+        final_drc = _summarize_full_drc(save_res.get("drcRaw"))
+        report["stages"]["nativeSave"] = {"ok": save_res["saved"], "saved": save_res["saved"]}
+        report["stages"]["finalDrc"] = final_drc
+        report["stages"]["postSaveScreenshot"] = save_res["screenshot"]
+
+    report["ok"] = bool(
+        plan["ok"]
+        and apply_res.get("ok")
+        and save_res["saved"]
+        and final_drc["otherErrorCount"] == 0
+        and final_drc["noConnectionCount"] == 0
+    )
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="MyEDA PCB Pipeline (Stage 1: Native Sync & Layout)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -228,6 +553,26 @@ def main() -> int:
     p_lay.add_argument("--keep-open", action="store_true", default=True, help="Keep visible window open after completion (default: True)")
     p_lay.add_argument("--close-after", action="store_true", help="Close CLI-opened session window after completion")
 
+    p_rt = sub.add_parser("route", help="Steps 2-5: Self-developed 45-deg Router + GND Pour + Rescue Vias + Stitching Vias + DRC + PNG")
+    p_rt.add_argument("--project", required=True, help="Path to local .eprj3 project (with placed PCB layout)")
+    p_rt.add_argument("--out", required=True, help="Output directory for routing report & post-save PNG")
+    p_rt.add_argument("--route-spec", default=None, help="Optional JSON strategy file (netWidthsMil, clearanceMil, skipNets, etc.)")
+    p_rt.add_argument("--no-pour", action="store_true", help="Skip GND copper pour")
+    p_rt.add_argument("--no-stitching", action="store_true", help="Skip GND stitching vias")
+    p_rt.add_argument("--headless", action="store_true", help="Run headless instead of visible window")
+    p_rt.add_argument("--keep-open", action="store_true", default=True, help="Keep visible window open after completion (default: True)")
+    p_rt.add_argument("--close-after", action="store_true", help="Close CLI-opened session window after completion")
+
+    p_sk = sub.add_parser("silkscreen", help="Step 6: Zero-overlap Designator silkscreen organizer (never moves footprints)")
+    p_sk.add_argument("--project", required=True, help="Path to local .eprj3 project")
+    p_sk.add_argument("--out", required=True, help="Output directory for silkscreen report & post-save PNG")
+    p_sk.add_argument("--font-mil", type=float, default=36.0, help="Preferred designator font height in mil (default: 36)")
+    p_sk.add_argument("--min-font-mil", type=float, default=32.0, help="Minimum fallback font height in mil (default: 32)")
+    p_sk.add_argument("--line-width-mil", type=float, default=6.0, help="Silkscreen stroke width in mil (default: 6)")
+    p_sk.add_argument("--headless", action="store_true", help="Run headless instead of visible window")
+    p_sk.add_argument("--keep-open", action="store_true", default=True, help="Keep visible window open after completion (default: True)")
+    p_sk.add_argument("--close-after", action="store_true", help="Close CLI-opened session window after completion")
+
     args = parser.parse_args()
     proj_path = Path(args.project).expanduser().resolve()
     out_dir = Path(args.out).expanduser().resolve()
@@ -237,6 +582,40 @@ def main() -> int:
 
     if args.cmd == "sync":
         res = run_sync(proj_path, out_dir, layers=args.layers, headless=headless, keep_open=keep_open)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "route":
+        res = run_route(
+            project_path=proj_path,
+            out_dir=out_dir,
+            route_spec_path=Path(args.route_spec).expanduser().resolve() if args.route_spec else None,
+            pour_gnd=not args.no_pour,
+            add_stitching=not args.no_stitching,
+            headless=headless,
+            keep_open=keep_open,
+        )
+        (out_dir / "pcb_route_report.json").write_text(
+            json.dumps(res, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "silkscreen":
+        res = run_silkscreen(
+            project_path=proj_path,
+            out_dir=out_dir,
+            font_mil=args.font_mil,
+            min_font_mil=args.min_font_mil,
+            line_width_mil=args.line_width_mil,
+            headless=headless,
+            keep_open=keep_open,
+        )
+        (out_dir / "pcb_silkscreen_report.json").write_text(
+            json.dumps(res, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 

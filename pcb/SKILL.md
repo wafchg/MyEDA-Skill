@@ -46,4 +46,9 @@ description: MyEDA PCB 模块（当前阶段：源头强绑定原生同步 + 物
    ```bash
    python pcb/scripts/pcb_pipeline.py layout --project <xxx.eprj3> --spec pcb_layout_spec.json --out <out_dir>
    ```
-   用 `read_file` 查看 `<out_dir>/*_pcb_layout.png` 做最终视觉复核。
+   用 `read_file` 查看 `<out_dir>/*_pcb_layout.png` 做布局视觉复核。
+5. **Step 2~5（自研 45° 双层布线 + 顶/底层 GND 铺铜 + 残余 GND 补孔 + 缝合过孔 + 终审 DRC）**：
+   ```bash
+   python pcb/scripts/pcb_pipeline.py route --project <xxx.eprj3> --out <out_dir> [--route-spec pcb_route_spec.json]
+   ```
+   用 `read_file` 查看 `<out_dir>/*_pcb_routed.png` 与 `pcb_route_report.json` 复核最终走线、铺铜与 DRC 结果。

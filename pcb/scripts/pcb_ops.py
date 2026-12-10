@@ -234,12 +234,25 @@ def pull_pcb_truth(
           if (pLayer === 12) isThroughHole = true;
           const pxMil = Number(p.getState_X());
           const pyMil = Number(p.getState_Y());
+          const pRot = Number((p.getState_Rotation && p.getState_Rotation()) || 0);
+          const padShape = p.getState_Pad ? p.getState_Pad() : null;
+          let pwMil = 24, phMil = 24;
+          if (Array.isArray(padShape) && padShape.length >= 3) {
+            pwMil = Math.abs(Number(padShape[1]) || 24);
+            phMil = Math.abs(Number(padShape[2]) || pwMil);
+          }
+          const rotMod = Math.abs(Math.round(pRot)) % 180;
+          const worldW = (rotMod >= 45 && rotMod <= 135) ? phMil : pwMil;
+          const worldH = (rotMod >= 45 && rotMod <= 135) ? pwMil : phMil;
           padsOut.push({
+            primitiveId: p.getState_PrimitiveId ? p.getState_PrimitiveId() : null,
             padNumber: String((p.getState_PadNumber && p.getState_PadNumber()) || ''),
             net: String((p.getState_Net && p.getState_Net()) || ''),
             layer: pLayer,
             x: m2mm(pxMil),
             y: m2mm(pyMil),
+            width: m2mm(worldW),
+            height: m2mm(worldH),
             localX: m2mm(pxMil - xMil),
             localY: m2mm(pyMil - yMil),
           });
@@ -278,11 +291,32 @@ def pull_pcb_truth(
     const layerCount = await eda.pcb_Layer.getTheNumberOfCopperLayers();
     const nets = (await eda.pcb_Net.getAllNetsName()) || [];
 
+    // Read current BOARD_OUTLINE (layer 11) bbox in mm
+    let boardOutlineMm = null;
+    try {
+      const outlineIds = [];
+      for (const pl of ((await eda.pcb_PrimitivePolyline.getAll()) || [])) {
+        if (Number(pl.getState_Layer()) === 11) outlineIds.push(pl.getState_PrimitiveId());
+      }
+      if (outlineIds.length > 0) {
+        const obb = await eda.pcb_Primitive.getPrimitivesBBox(outlineIds);
+        if (obb && Number.isFinite(obb.minX)) {
+          boardOutlineMm = {
+            x: m2mm(obb.minX),
+            y: m2mm(obb.minY),
+            width: r4((obb.maxX - obb.minX) * MIL_TO_MM),
+            height: r4((obb.maxY - obb.minY) * MIL_TO_MM),
+          };
+        }
+      }
+    } catch (e) {}
+
     return {
       ok: true,
       unit: 'mm',
       pcbUuid,
       layerCount,
+      boardOutline: boardOutlineMm,
       componentCount: compList.length,
       netCount: nets.length,
       nets,
@@ -571,4 +605,273 @@ def save_pcb_and_audit(
         shot_info["error"] = res["captureError"]
 
     res["screenshot"] = shot_info
+    return res
+
+
+def apply_pcb_routing(
+    client: EdaCliClient,
+    session_id: str,
+    pcb_uuid: str,
+    tracks: List[Dict[str, Any]],
+    vias: List[Dict[str, Any]],
+    clear_existing: bool = True,
+    timeout_ms: int = 180000,
+) -> Dict[str, Any]:
+    """
+    Write routed copper tracks (PCB_PrimitiveLine) and vias (PCB_PrimitiveVia) atomically in mm -> mil.
+    When clear_existing=True, clears existing copper tracks (Top=1/Bottom=2) and vias first (never touches outline/components).
+    """
+    js = r"""
+    const { pcbUuid, tracks, vias, clearExisting } = __CLI__.args;
+    const MM_TO_MIL = 39.37007874015748;
+    const mm2mil = (v) => Number(v) * MM_TO_MIL;
+
+    const tabId = await eda.dmt_EditorControl.openDocument(pcbUuid);
+    if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000))) {
+      throw new Error(`PCB_ROUTE_NOT_READY: pcbUuid=${pcbUuid}`);
+    }
+    try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (e) {}
+
+    const grpRes = await eda.pcb_Document.beginCommandGroup('MyEDA_ApplyPcbRouting');
+    const groupId = typeof grpRes === 'string' ? grpRes : (grpRes && grpRes.groupId) ? String(grpRes.groupId) : '';
+    try {
+      let clearedTracks = 0;
+      let clearedVias = 0;
+      if (clearExisting) {
+        const oldLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+        const copperLineIds = [];
+        for (const ln of oldLines) {
+          const lay = Number(ln.getState_Layer());
+          if (lay === 1 || lay === 2 || (lay >= 15 && lay <= 44)) {
+            copperLineIds.push(ln.getState_PrimitiveId());
+          }
+        }
+        if (copperLineIds.length > 0) {
+          await eda.pcb_PrimitiveLine.delete(copperLineIds);
+          clearedTracks = copperLineIds.length;
+        }
+        const oldViaIds = (await eda.pcb_PrimitiveVia.getAllPrimitiveId()) || [];
+        if (oldViaIds.length > 0) {
+          await eda.pcb_PrimitiveVia.delete(oldViaIds);
+          clearedVias = oldViaIds.length;
+        }
+      }
+
+      let createdTracks = 0;
+      for (const tr of (tracks || [])) {
+        const x1 = mm2mil(tr.x1);
+        const y1 = mm2mil(tr.y1);
+        const x2 = mm2mil(tr.x2);
+        const y2 = mm2mil(tr.y2);
+        if (Math.hypot(x2 - x1, y2 - y1) < 0.05) continue;
+        const wMil = tr.widthMil !== undefined ? Number(tr.widthMil) : mm2mil(tr.widthMm || 0.254);
+        const obj = await eda.pcb_PrimitiveLine.create(
+          String(tr.net || ''),
+          Number(tr.layer || 1),
+          x1,
+          y1,
+          x2,
+          y2,
+          wMil,
+          false
+        );
+        if (!obj) {
+          throw new Error(`TRACK_CREATE_FAILED: net=${tr.net} (${tr.x1},${tr.y1})->(${tr.x2},${tr.y2})`);
+        }
+        createdTracks++;
+      }
+
+      let createdVias = 0;
+      let skippedDupVias = 0;
+      // HARD GUARD (never two holes on one spot): 补孔会被 step4 与闭合修复循环各调用一次，且相邻网格
+      // 也能各落一孔。同坐标或相距 <0.8mm（= via 直径 0.6 + 6.6mil 间距）的孔一律跳过，否则官方 DRC
+      // 必报 Other Spacing: Hole x Hole。
+      const MIN_VIA_SEP_MIL = 0.8 * MM_TO_MIL;
+      const seenPts = [];
+      for (const ov of ((await eda.pcb_PrimitiveVia.getAll()) || [])) {
+        try { seenPts.push([Number(ov.getState_X()), Number(ov.getState_Y())]); } catch (e) {}
+      }
+      for (const v of (vias || [])) {
+        const holeMil = v.holeMil !== undefined ? Number(v.holeMil) : mm2mil(v.holeMm || 0.3);
+        const diaMil = v.diameterMil !== undefined ? Number(v.diameterMil) : mm2mil(v.diameterMm || 0.6);
+        const vType = v.viaType !== undefined ? Number(v.viaType) : 0; // 0=VIA, 2=SUTURE
+        const vxMil = mm2mil(v.x);
+        const vyMil = mm2mil(v.y);
+        let tooClose = false;
+        for (const p of seenPts) {
+          if (Math.hypot(p[0] - vxMil, p[1] - vyMil) < MIN_VIA_SEP_MIL) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) {
+          skippedDupVias++;
+          continue;
+        }
+        const obj = await eda.pcb_PrimitiveVia.create(
+          String(v.net || ''),
+          vxMil,
+          vyMil,
+          holeMil,
+          diaMil,
+          vType,
+          null,
+          null,
+          false
+        );
+        if (!obj) {
+          throw new Error(`VIA_CREATE_FAILED: net=${v.net} (${v.x},${v.y})`);
+        }
+        seenPts.push([vxMil, vyMil]);
+        createdVias++;
+      }
+
+      if (groupId) await eda.pcb_Document.commitCommandGroup(groupId);
+      try { await eda.pcb_Document.startCalculatingRatline(); } catch (e) {}
+
+      return {
+        ok: true,
+        clearedTracks,
+        clearedVias,
+        createdTracks,
+        createdVias,
+        skippedDupVias,
+      };
+    } catch (err) {
+      if (groupId) {
+        try { await eda.pcb_Document.rollbackCommandGroup(groupId); } catch (e) {}
+      }
+      throw err;
+    }
+    """
+    return client.invoke_js(
+        session_id,
+        js,
+        args={
+            "pcbUuid": pcb_uuid,
+            "tracks": tracks,
+            "vias": vias,
+            "clearExisting": bool(clear_existing),
+        },
+        timeout_ms=timeout_ms,
+    )
+
+
+def apply_gnd_copper_pour(
+    client: EdaCliClient,
+    session_id: str,
+    pcb_uuid: str,
+    board_outline: Dict[str, Any],
+    gnd_net: str = "GND",
+    layers: List[int] = [1, 2],
+    margin_mm: float = 0.35,
+    timeout_ms: int = 120000,
+) -> Dict[str, Any]:
+    """
+    Step 3: Create solid GND copper pours on requested layers (with preserveSilos=false to auto-remove dead copper)
+    and rebuild all copper regions natively.
+    """
+    js = r"""
+    const { pcbUuid, boardOutline, gndNet, layers, marginMm } = __CLI__.args;
+    const MM_TO_MIL = 39.37007874015748;
+    const mm2mil = (v) => Number(v) * MM_TO_MIL;
+
+    const tabId = await eda.dmt_EditorControl.openDocument(pcbUuid);
+    if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000))) {
+      throw new Error(`PCB_POUR_NOT_READY: pcbUuid=${pcbUuid}`);
+    }
+    try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (e) {}
+
+    // Remove previous MYEDA_GND_* pours
+    const oldPours = (await eda.pcb_PrimitivePour.getAll()) || [];
+    const oldIds = [];
+    for (const p of oldPours) {
+      const pname = String((p.getState_PourName && p.getState_PourName()) || '');
+      if (/^MYEDA_GND_/i.test(pname)) {
+        oldIds.push(p.getState_PrimitiveId());
+      }
+    }
+    if (oldIds.length > 0) {
+      await eda.pcb_PrimitivePour.delete(oldIds);
+    }
+
+    const bx = mm2mil(Number(boardOutline.x) + Number(marginMm));
+    const byTop = mm2mil(Number(boardOutline.y) + Number(boardOutline.height) - Number(marginMm));
+    const bw = mm2mil(Number(boardOutline.width) - 2 * Number(marginMm));
+    const bh = mm2mil(Number(boardOutline.height) - 2 * Number(marginMm));
+    const br = mm2mil(Math.max(0.0, Number(boardOutline.cornerRadius || 3.0) - Number(marginMm)));
+
+    const createdPours = [];
+    for (const lay of (layers || [1, 2])) {
+      const poly = eda.pcb_MathPolygon.createComplexPolygon([['R', bx, byTop, bw, bh, 0, br]]);
+      if (!poly) {
+        throw new Error(`POUR_POLYGON_INVALID: layer=${lay}`);
+      }
+      const pName = `MYEDA_GND_L${lay}`;
+      const pObj = await eda.pcb_PrimitivePour.create(
+        String(gndNet || 'GND'),
+        Number(lay),
+        poly,
+        'solid',
+        false, // preserveSilos=false: auto-remove dead islands!
+        pName,
+        1,
+        10,
+        false
+      );
+      if (!pObj) {
+        throw new Error(`POUR_CREATE_FAILED: layer=${lay}`);
+      }
+      createdPours.push({ layer: lay, name: pName, primitiveId: pObj.getState_PrimitiveId() });
+    }
+
+    await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+    try { await eda.pcb_Document.startCalculatingRatline(); } catch (e) {}
+
+    return {
+      ok: true,
+      removedOldPours: oldIds.length,
+      createdPours,
+    };
+    """
+    return client.invoke_js(
+        session_id,
+        js,
+        args={
+            "pcbUuid": pcb_uuid,
+            "boardOutline": board_outline,
+            "gndNet": gnd_net,
+            "layers": list(layers),
+            "marginMm": float(margin_mm),
+        },
+        timeout_ms=timeout_ms,
+    )
+
+
+def add_vias_and_rebuild_pour(
+    client: EdaCliClient,
+    session_id: str,
+    pcb_uuid: str,
+    vias: List[Dict[str, Any]],
+    rebuild_pour: bool = True,
+    timeout_ms: int = 120000,
+) -> Dict[str, Any]:
+    """Step 4 & 5: Add rescue GND vias or stitching vias (viaType=2) and rebuild copper pours."""
+    if not vias:
+        return {"ok": True, "createdVias": 0}
+    res = apply_pcb_routing(
+        client=client,
+        session_id=session_id,
+        pcb_uuid=pcb_uuid,
+        tracks=[],
+        vias=vias,
+        clear_existing=False,
+        timeout_ms=timeout_ms,
+    )
+    if rebuild_pour:
+        client.invoke_js(
+            session_id,
+            "await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); return {ok: true};",
+            timeout_ms=timeout_ms,
+        )
     return res
