@@ -1464,12 +1464,21 @@ class BoardGridRouter:
             for bp in remaining:
                 # Pick closest already-connected pad as heuristic guide
                 guide_p = min(connected_pads_ref, key=lambda t: math.hypot(bp["x"] - t["x"], bp["y"] - t["y"]))
-                path = self._astar_route_pair(
-                    nid=nid,
-                    src_pad=bp,
-                    dst_pad=guide_p,
-                    own_pad_states=own_states,
-                    allow_vias=not force_top_only,
+                # 共线母线：两焊盘中心同 y（或同 x）且直线合法时，直接一根直线串过去，
+                # 而不是让 A* 一个个绕（R8..R15 那排 +5V 焊盘就是典型场景）。
+                path = None
+                if abs(bp["y"] - guide_p["y"]) <= 0.10 or abs(bp["x"] - guide_p["x"]) <= 0.10:
+                    if self._direct_line_ok(bp, guide_p, nid, width_mil):
+                        cand_bus = self._grid_straight_path(bp, guide_p)
+                        if not any(self.edge_keepout[gy * self.nx + gx] for _l, gx, gy in cand_bus):
+                            path = cand_bus
+                if path is None:
+                    path = self._astar_route_pair(
+                        nid=nid,
+                        src_pad=bp,
+                        dst_pad=guide_p,
+                        own_pad_states=own_states,
+                        allow_vias=not force_top_only,
                     via_cost=via_cost,
                     bottom_step_bias=bottom_bias,
                     allow_negotiation=allow_negotiation,
