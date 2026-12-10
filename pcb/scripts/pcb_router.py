@@ -234,6 +234,8 @@ class BoardGridRouter:
             str(n).strip().upper()
             for n in (self.spec.get("skipNets") if self.spec.get("skipNets") is not None else list(_GND_NETS))
         }
+        # 每条网络实际落盘的路径（polish 阶段要按它重盖整块板）
+        self.net_path_specs: Dict[int, List[Tuple[Any, Any, Any, float, bool]]] = {}
         self.net_width_overrides: Dict[str, float] = {
             str(k).strip().upper(): float(v)
             for k, v in (self.spec.get("netWidthsMil") or {}).items()
@@ -774,6 +776,7 @@ class BoardGridRouter:
         dst_pad: Dict[str, Any],
         is_locked: bool,
     ) -> None:
+        self.net_path_specs.setdefault(nid, []).append((path, src_pad, dst_pad, width_mil, is_locked))
         tracks: List[Dict[str, Any]] = []
         vias: List[Dict[str, Any]] = []
         core_added: List[Tuple[int, int]] = []
@@ -948,6 +951,7 @@ class BoardGridRouter:
             self.via_near_count[v_idx] = max(0, self.via_near_count[v_idx] - 1)
         self.net_tracks.pop(nid, None)
         self.net_vias.pop(nid, None)
+        self.net_path_specs.pop(nid, None)
 
     def _order_pairs_for_net(self, net_name: str, pads: List[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
         if len(pads) < 2:
@@ -1070,6 +1074,92 @@ class BoardGridRouter:
                 if _pt_seg_dist(float(v["x"]), float(v["y"]), x1, y1, x2, y2) < hw + self.via_dia_mm / 2.0 + clr:
                     return False
         return True
+
+    def _seg_ok_between(self, a: Tuple[int, int, int], b: Tuple[int, int, int], nid: int, width_mil: float) -> bool:
+        """两点之间的直线段是否可用（同层、0/45/90 方向、且不压异网铜）。"""
+        la, ax, ay = a
+        lb, bx, by = b
+        if la != lb:
+            return False
+        ddx, ddy = abs(bx - ax), abs(by - ay)
+        if ddx and ddy and ddx != ddy:
+            return False
+        x1, y1 = self.grid_to_mm(ax, ay)
+        x2, y2 = self.grid_to_mm(bx, by)
+        hw = float(width_mil) * MIL_TO_MM / 2.0
+        layer_id = la + 1
+        for nid2, tl in self.net_tracks.items():
+            if nid2 == nid:
+                continue
+            for t in tl:
+                if int(t["layer"]) != layer_id:
+                    continue
+                hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
+                if _seg_seg_dist(x1, y1, x2, y2, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + self.gnd_track_clearance_mm:
+                    return False
+        for p in self.all_pads:
+            if p["netId"] == nid:
+                continue
+            if len(p["layers"]) == 1 and la not in p["layers"]:   # layers 是 0-based（0=顶层）
+                continue
+            req_pad = self.gnd_hole_clearance_mm if len(p["layers"]) == 2 else self.gnd_pad_clearance_mm
+            if _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) < hw + req_pad:
+                return False
+        for nid2, vl in self.net_vias.items():
+            if nid2 == nid:
+                continue
+            for v in vl:
+                if _pt_seg_dist(float(v["x"]), float(v["y"]), x1, y1, x2, y2) < hw + self.via_dia_mm / 2.0 + self.gnd_via_clearance_mm:
+                    return False
+        return True
+
+    def _shortcut_path(self, path: List[Tuple[int, int, int]], nid: int, width_mil: float) -> List[Tuple[int, int, int]]:
+        """把折线抄近：反复用单段 0/45/90° 替换最长可达区间，减少拐角。"""
+        if len(path) < 3:
+            return path
+        out: List[Tuple[int, int, int]] = []
+        i, n = 0, len(path)
+        while i < n - 1:
+            k = n - 1
+            while k > i + 1 and not self._seg_ok_between(path[i], path[k], nid, width_mil):
+                k -= 1
+            out.append(path[i])
+            i = k
+        out.append(path[-1])
+        return out
+
+    def _polish_paths(self) -> Dict[str, int]:
+        """布线完成后的最后一遍折线整形。
+
+        时机很关键：必须在**全部网络都布完**之后跑，这样 `_seg_ok_between` 里的几何校验
+        看到的是完整铜箔，才不会出现"抄近时压到后来才布的线"（这是之前 2 处 45° 交叉的根因）。
+        """
+        if not self.net_path_specs:
+            return {}
+        stats: Dict[str, int] = {"paths": 0, "shortened": 0, "verts_before": 0, "verts_after": 0}
+        polished: Dict[int, List[Tuple[Any, Any, Any, float, bool]]] = {}
+        for nid, specs in list(self.net_path_specs.items()):
+            out = []
+            for (path, ps, pe, w, locked) in specs:
+                p2 = self._shortcut_path(path, nid, w) if len(path) > 2 else path
+                stats["paths"] += 1
+                stats["verts_before"] += len(path)
+                stats["verts_after"] += len(p2)
+                if len(p2) < len(path):
+                    stats["shortened"] += 1
+                out.append((p2, ps, pe, w, locked))
+            polished[nid] = out
+        if stats["verts_after"] >= stats["verts_before"]:
+            return stats          # 没有收益就不动板子
+        # 逐网络：拆 → 就地整形（校验用"当前板面全部铜箔"）→ 立刻盖回。
+        # 这样每条网络整形时，其它网络要么是原始版本、要么已整形完毕，互相之间不可能撞。
+        for nid, specs in polished.items():
+            self._rip_up_net(nid)
+            net_name = self.id_to_net[nid]
+            for (path, ps, pe, w, locked) in specs:
+                path2 = self._shortcut_path(path, nid, w) if len(path) > 2 else path
+                self._stamp_path(nid, net_name, path2, w, ps, pe, is_locked=locked)
+        return stats
 
     def _route_single_net(
         self,
@@ -1906,6 +1996,15 @@ class BoardGridRouter:
             last_drc = self.check_continuous_drc()
             if not improved:
                 break
+
+        # --- P7: 折线整形（最后一遍：抄近减拐角），校验看的是完整铜箔 ---
+        if bool(self.spec.get("pathPolish", False)):
+            try:
+                stage_stats.update(
+                    {"p7_" + k: v for k, v in self._polish_paths().items()}
+                )
+            except Exception as _exc:  # noqa: BLE001
+                stage_stats["p7_error"] = 1
 
         last_drc = self.check_continuous_drc()
         overlap_nets, _ = self._find_grid_overlaps()
