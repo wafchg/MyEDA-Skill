@@ -542,23 +542,8 @@ class BoardGridRouter:
 
         goal_states: Set[int] = set(target_states) if target_states else set()
         t_idx = tgy * nx + tgx
-        # 矩形焊盘：goal 放在"短边外侧"的格点，迫使线从长轴方向进入（而非宽边）。
-        # 这样最后一段短桩就是沿长轴的，出线自然从短边垂直引出。
-        _ew, _eh = float(dst_pad.get("width", 0)), float(dst_pad.get("height", 0))
-        _dex, _dey = int(dst_pad.get("escDx", 0)), int(dst_pad.get("escDy", 0))
-        if abs(_ew - _eh) > 0.05 and (_dex or _dey):
-            step = int(round(((_eh / 2.0) if _dey else (_ew / 2.0)) / self.grid_mm))
-            step = max(1, step)
-            gx_e, gy_e = tgx + (step if _dex > 0 else -step if _dex < 0 else 0), \
-                         tgy + (step if _dey > 0 else -step if _dey < 0 else 0)
-            if 0 <= gx_e < nx and 0 <= gy_e < ny:
-                e_idx = gy_e * nx + gx_e
-                for lay in dst_pad["layers"]:
-                    goal_states.add(lay * size + e_idx)
-        # 矩形焊盘：只保留短边外侧 goal，不再把焊盘中心格点当 goal
-        if not (abs(_ew - _eh) > 0.05 and (_dex or _dey)):
-            for lay in dst_pad["layers"]:
-                goal_states.add(lay * size + t_idx)
+        for lay in dst_pad["layers"]:
+            goal_states.add(lay * size + t_idx)
 
         # O(1) buffer reset via incrementing stamp_id
         self._stamp_id += 1
@@ -1033,21 +1018,42 @@ class BoardGridRouter:
                 seg_start = i
         tracks.extend(self._simplify_run(net_name, path[seg_start:], width_mil))
 
-        # Exact pad center stub (< 0.14mm inside pad) — never shifts the main grid-aligned track!
+        # 走线端点直接落在焊盘中心。终点桩必须做几何校验：
+        # 撞到异网铜就不补（宁可留 0.06mm 微间隙，也不能让整网布不通 / DRC 炸）。
         if path:
+            def _stub_ok(x1: float, y1: float, x2: float, y2: float, lay: int, net: str, wmil: float) -> bool:
+                hw = float(wmil) * MIL_TO_MM / 2.0
+                for t in self.net_tracks.get(nid, []):
+                    if int(t["layer"]) != lay or t["net"] == net:
+                        continue
+                for nid2, tl in self.net_tracks.items():
+                    if nid2 == nid:
+                        continue
+                    for t in tl:
+                        if int(t["layer"]) != lay:
+                            continue
+                        hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
+                        if _seg_seg_dist(x1, y1, x2, y2, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + self.gnd_track_clearance_mm:
+                            return False
+                for p in self.all_pads:
+                    if p["netId"] == nid:
+                        continue
+                    if len(p["layers"]) == 1 and lay not in p["layers"]:
+                        continue
+                    if _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) < hw + self.gnd_pad_clearance_mm:
+                        return False
+                return True
+
             sx0, sy0 = self.grid_to_mm(path[0][1], path[0][2])
-            if math.hypot(src_pad["x"] - sx0, src_pad["y"] - sy0) > 0.005:
-                tracks[:0] = self._axis_stub(
-                    net_name, 1 if path[0][0] == 0 else 2,
-                    src_pad["x"], src_pad["y"], sx0, sy0, width_mil,
-                )
-            if path[-1][1] == dst_pad["gx"] and path[-1][2] == dst_pad["gy"]:
-                ex0, ey0 = self.grid_to_mm(path[-1][1], path[-1][2])
-                if math.hypot(dst_pad["x"] - ex0, dst_pad["y"] - ey0) > 0.005:
-                    tracks.extend(self._axis_stub(
-                        net_name, 1 if path[-1][0] == 0 else 2,
-                        ex0, ey0, dst_pad["x"], dst_pad["y"], width_mil,
-                    ))
+            lay0 = 1 if path[0][0] == 0 else 2
+            if math.hypot(src_pad["x"] - sx0, src_pad["y"] - sy0) > 0.005 and \
+               _stub_ok(src_pad["x"], src_pad["y"], sx0, sy0, lay0, net_name, width_mil):
+                tracks[:0] = self._axis_stub(net_name, lay0, src_pad["x"], src_pad["y"], sx0, sy0, width_mil)
+            ex0, ey0 = self.grid_to_mm(path[-1][1], path[-1][2])
+            lay1 = 1 if path[-1][0] == 0 else 2
+            if math.hypot(dst_pad["x"] - ex0, dst_pad["y"] - ey0) > 0.005 and \
+               _stub_ok(ex0, ey0, dst_pad["x"], dst_pad["y"], lay1, net_name, width_mil):
+                tracks.extend(self._axis_stub(net_name, lay1, ex0, ey0, dst_pad["x"], dst_pad["y"], width_mil))
 
         # 落盘前最后一步：首尾焊盘主干一次性对齐到焊盘中心线
         # 事后主干平移已废弃：它制造 Y 形重叠。出线精度改由"精确中心桩 + A* 轴向 seed"保证。
