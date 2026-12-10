@@ -575,16 +575,36 @@ class BoardGridRouter:
         dy0 = abs(sgy - tgy)
         h0 = h_weight * ((dx0 + 0.41421356 * dy0) if dx0 >= dy0 else (dy0 + 0.41421356 * dx0))
 
+        # 矩形焊盘：出线必须从焊盘中线沿正交方向走，且先直行一段（默认 3 格 = 0.6mm）。
+        # 只约束"第一步方向 + 前 N 格不许拐"，在种子上做，A* 自己会绕开。
+        _ped_straight = int(self.spec.get("padExitStraightCells", 3))
+        src_rect = abs(float(src_pad.get("width", 0)) - float(src_pad.get("height", 0))) > 0.05
+        dst_rect = abs(float(dst_pad.get("width", 0)) - float(dst_pad.get("height", 0))) > 0.05
         for lay in src_pad["layers"]:
             if not allow_vias and lay == 1 and has_top_src and 0 in dst_pad["layers"]:
                 continue
             st = lay * size + s_idx
-            # Through-hole pads strongly prefer leaving on TopLayer to keep Bottom GND plane intact!
             init_g = 32.0 if (lay == 1 and has_top_src) else 0.0
             vis_buf[st] = sid
             g_buf[st] = init_g
             p_buf[st] = -1
-            heapq.heappush(pq, (init_g + h0, init_g, st, -1))
+            if src_rect and _ped_straight > 0:
+                # 用四个正交方向做种子（方向索引 0=+x,2=-x,4=+y,6=-y，见 _DIRS8）
+                for d0 in (0, 2, 4, 6):
+                    ddx, ddy, dcost = _DIRS8[d0]
+                    nx0, ny0 = sgx + ddx, sgy + ddy
+                    if nx0 < 0 or nx0 >= nx or ny0 < 0 or ny0 >= ny:
+                        continue
+                    ni = ny0 * nx + nx0
+                    nst = lay * size + ni
+                    if vis_buf[nst] == sid and g_buf[nst] <= init_g + dcost:
+                        continue
+                    vis_buf[nst] = sid
+                    g_buf[nst] = init_g + dcost
+                    p_buf[nst] = st
+                    heapq.heappush(pq, (init_g + dcost + h0, init_g + dcost, nst, d0))
+            else:
+                heapq.heappush(pq, (init_g + h0, init_g, st, -1))
 
         def _pad_zone(pad: Dict[str, Any]) -> Tuple[int, int, int, int]:
             nxc = int(math.ceil(max(pad["width"], 0.0) / 2.0 / self.grid_mm))
@@ -787,7 +807,7 @@ class BoardGridRouter:
         只在路径两端各 2 步内做，端点完全不变 → 不会破坏连通性；
         中间格占用不合法就跳过该替换 → 不会引入 DRC。
         """
-        if len(path) < 3 or not bool(self.spec.get("padExitOrtho", True)):
+        if len(path) < 3 or not bool(self.spec.get("padExitOrtho", False)):
             return path
         out: List[Tuple[int, int, int]] = []
 
@@ -819,6 +839,20 @@ class BoardGridRouter:
             seg = fix_pair(out[-1], path[-1])
             out.extend(seg[1:])
         return out
+
+    @staticmethod
+    def _axis_stub(net_name: str, layer: int, px: float, py: float,
+                   gx: float, gy: float, width_mil: float) -> List[Dict[str, Any]]:
+        """焊盘中心到格点的短桩：两坐标都差时拆成两段正交，端点不变。"""
+        px, py, gx, gy = round(float(px), 4), round(float(py), 4), round(float(gx), 4), round(float(gy), 4)
+        def seg(x1: float, y1: float, x2: float, y2: float) -> Dict[str, Any]:
+            return {"net": net_name, "layer": layer, "x1": x1, "y1": y1,
+                    "x2": x2, "y2": y2, "widthMil": width_mil}
+        if abs(px - gx) > 0.005 and abs(py - gy) > 0.005:
+            if abs(py - gy) >= abs(px - gx):
+                return [seg(px, py, px, gy), seg(px, gy, gx, gy)]
+            return [seg(px, py, gx, py), seg(gx, py, gx, gy)]
+        return [seg(px, py, gx, gy)]
 
     def _stamp_path(
         self,
@@ -895,27 +929,17 @@ class BoardGridRouter:
         if path:
             sx0, sy0 = self.grid_to_mm(path[0][1], path[0][2])
             if math.hypot(src_pad["x"] - sx0, src_pad["y"] - sy0) > 0.005:
-                tracks.insert(0, {
-                    "net": net_name,
-                    "layer": 1 if path[0][0] == 0 else 2,
-                    "x1": round(src_pad["x"], 4),
-                    "y1": round(src_pad["y"], 4),
-                    "x2": sx0,
-                    "y2": sy0,
-                    "widthMil": width_mil,
-                })
+                tracks[:0] = self._axis_stub(
+                    net_name, 1 if path[0][0] == 0 else 2,
+                    src_pad["x"], src_pad["y"], sx0, sy0, width_mil,
+                )
             if path[-1][1] == dst_pad["gx"] and path[-1][2] == dst_pad["gy"]:
                 ex0, ey0 = self.grid_to_mm(path[-1][1], path[-1][2])
                 if math.hypot(dst_pad["x"] - ex0, dst_pad["y"] - ey0) > 0.005:
-                    tracks.append({
-                        "net": net_name,
-                        "layer": 1 if path[-1][0] == 0 else 2,
-                        "x1": ex0,
-                        "y1": ey0,
-                        "x2": round(dst_pad["x"], 4),
-                        "y2": round(dst_pad["y"], 4),
-                        "widthMil": width_mil,
-                    })
+                    tracks.extend(self._axis_stub(
+                        net_name, 1 if path[-1][0] == 0 else 2,
+                        ex0, ey0, dst_pad["x"], dst_pad["y"], width_mil,
+                    ))
 
         # Deduplicate against already-stamped cells for this multi-pad net
         prev_core = set(self.net_core_cells.get(nid, ()))
