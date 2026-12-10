@@ -766,6 +766,60 @@ class BoardGridRouter:
 
         return None
 
+    def _cell_free_for_net(self, lay: int, gx: int, gy: int, nid: int) -> bool:
+        """该格是否可放置本网络的走线（无其它焊盘/走线占用、不在板边禁布区）。"""
+        if not (0 <= gx < self.nx and 0 <= gy < self.ny):
+            return False
+        idx = gy * self.nx + gx
+        if self.edge_keepout[idx]:
+            return False
+        sb = self.static_pad_block[lay][idx]
+        if sb != -1 and sb != nid:
+            return False
+        if self.core_count[lay][idx] or self.halo_count[lay][idx]:
+            return False
+        return True
+
+    def _ortho_pad_steps(self, path: List[Tuple[int, int, int]], nid: int,
+                         src_pad: Dict[str, Any], dst_pad: Dict[str, Any]) -> List[Tuple[int, int, int]]:
+        """焊盘出入口的 45° 步进换成两步正交（端点不变），实现"从焊盘中线横平竖直引出"。
+
+        只在路径两端各 2 步内做，端点完全不变 → 不会破坏连通性；
+        中间格占用不合法就跳过该替换 → 不会引入 DRC。
+        """
+        if len(path) < 3 or not bool(self.spec.get("padExitOrtho", True)):
+            return path
+        out: List[Tuple[int, int, int]] = []
+
+        def fix_pair(a: Tuple[int, int, int], b: Tuple[int, int, int]) -> List[Tuple[int, int, int]]:
+            la, ax, ay = a
+            lb, bx, by = b
+            if la != lb or (ax == bx or ay == by):
+                return [a, b]
+            # 45° 步进 → 两个正交步进，优先选不撞人的那个中间格
+            for mx, my in ((bx, ay), (ax, by)):
+                if self._cell_free_for_net(la, mx, my, nid):
+                    return [a, (la, mx, my), b]
+            return [a, b]
+
+        # 头部 2 步
+        out.append(path[0])
+        for i in (0, 1):
+            if i + 1 < len(path):
+                seg = fix_pair(out[-1], path[i + 1])
+                out.extend(seg[1:])
+            else:
+                out.append(path[i + 1])
+        # 中部原样
+        consumed = 2
+        for i in range(consumed + 1, max(consumed + 1, len(path) - 2)):
+            out.append(path[i])
+        # 尾部 1 步
+        if len(out) >= 2 and len(path) >= 2:
+            seg = fix_pair(out[-1], path[-1])
+            out.extend(seg[1:])
+        return out
+
     def _stamp_path(
         self,
         nid: int,
@@ -777,6 +831,7 @@ class BoardGridRouter:
         is_locked: bool,
     ) -> None:
         self.net_path_specs.setdefault(nid, []).append((path, src_pad, dst_pad, width_mil, is_locked))
+        path = self._ortho_pad_steps(path, nid, src_pad, dst_pad)
         tracks: List[Dict[str, Any]] = []
         vias: List[Dict[str, Any]] = []
         core_added: List[Tuple[int, int]] = []
