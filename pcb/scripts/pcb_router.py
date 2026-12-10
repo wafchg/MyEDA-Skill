@@ -542,8 +542,23 @@ class BoardGridRouter:
 
         goal_states: Set[int] = set(target_states) if target_states else set()
         t_idx = tgy * nx + tgx
-        for lay in dst_pad["layers"]:
-            goal_states.add(lay * size + t_idx)
+        # 矩形焊盘：goal 放在"短边外侧"的格点，迫使线从长轴方向进入（而非宽边）。
+        # 这样最后一段短桩就是沿长轴的，出线自然从短边垂直引出。
+        _ew, _eh = float(dst_pad.get("width", 0)), float(dst_pad.get("height", 0))
+        _dex, _dey = int(dst_pad.get("escDx", 0)), int(dst_pad.get("escDy", 0))
+        if abs(_ew - _eh) > 0.05 and (_dex or _dey):
+            step = int(round(((_eh / 2.0) if _dey else (_ew / 2.0)) / self.grid_mm))
+            step = max(1, step)
+            gx_e, gy_e = tgx + (step if _dex > 0 else -step if _dex < 0 else 0), \
+                         tgy + (step if _dey > 0 else -step if _dey < 0 else 0)
+            if 0 <= gx_e < nx and 0 <= gy_e < ny:
+                e_idx = gy_e * nx + gx_e
+                for lay in dst_pad["layers"]:
+                    goal_states.add(lay * size + e_idx)
+        # 矩形焊盘：只保留短边外侧 goal，不再把焊盘中心格点当 goal
+        if not (abs(_ew - _eh) > 0.05 and (_dex or _dey)):
+            for lay in dst_pad["layers"]:
+                goal_states.add(lay * size + t_idx)
 
         # O(1) buffer reset via incrementing stamp_id
         self._stamp_id += 1
@@ -686,7 +701,15 @@ class BoardGridRouter:
                     ):
                         continue
 
-                if nst not in goal_states:
+                if nst in goal_states:
+                    # 终点：必须从矩形焊盘的短边（长轴方向）进入
+                    if dst_rect_pad:
+                        _ew, _eh = float(dst_pad.get("width", 0)), float(dst_pad.get("height", 0))
+                        _dex, _dey = int(dst_pad.get("escDx", 0)), int(dst_pad.get("escDy", 0))
+                        want_y = (_dey != 0 or _eh > _ew)
+                        if ((ddx != 0 and ddy != 0) or (want_y and ddy == 0) or (not want_y and ddx == 0)):
+                            continue
+                else:
                     sb = spb[n_idx]
                     if sb != -1 and sb != nid and nst not in own_pad_states:
                         continue
