@@ -584,6 +584,19 @@ class BoardGridRouter:
             p_buf[st] = -1
             heapq.heappush(pq, (init_g + h0, init_g, st, -1))
 
+        def _pad_zone(pad: Dict[str, Any]) -> Tuple[int, int, int, int]:
+            nxc = int(math.ceil(max(pad["width"], 0.0) / 2.0 / self.grid_mm))
+            nyc = int(math.ceil(max(pad["height"], 0.0) / 2.0 / self.grid_mm))
+            return (pad["gx"] - nxc, pad["gy"] - nyc, pad["gx"] + nxc, pad["gy"] + nyc)
+
+        try:
+            src_zone = _pad_zone(src_pad)
+            dst_zone = _pad_zone(dst_pad)
+        except (KeyError, TypeError):
+            src_zone = dst_zone = None
+        src_rect_pad = abs(float(src_pad.get("width", 0)) - float(src_pad.get("height", 0))) > 0.05
+        dst_rect_pad = abs(float(dst_pad.get("width", 0)) - float(dst_pad.get("height", 0))) > 0.05
+
         expansions = 0
         heappop = heapq.heappop
         heappush = heapq.heappush
@@ -640,6 +653,17 @@ class BoardGridRouter:
                 n_idx = ny_i * nx + nx_i
                 nst = lay_off + n_idx
 
+                # 硬约束：出/进焊盘那一步必须沿轴向（±x/±y），也就是从焊盘中线垂直接出，
+                # 不允许斜着扎进/斜着抽出（用户要求：中线引出）。
+                if ddx != 0 and ddy != 0:
+                    # 只有"矩形焊盘"才要求沿中线垂直接出；圆形通孔焊盘没有中线方向，允许斜出。
+                    if src_rect_pad and prev_d == -1:
+                        continue
+                    if dst_rect_pad and dst_zone is not None and (
+                        dst_zone[0] <= nx_i <= dst_zone[2] and dst_zone[1] <= ny_i <= dst_zone[3]
+                    ):
+                        continue
+
                 if nst not in goal_states:
                     sb = spb[n_idx]
                     if sb != -1 and sb != nid and nst not in own_pad_states:
@@ -668,6 +692,9 @@ class BoardGridRouter:
                     diff = abs(prev_d - d_i)
                     if diff > 4:
                         diff = 8 - diff
+                    # 硬约束：禁止锐角（135°/180° 转向）——只允许直行、45°、90°
+                    if diff >= 3:
+                        continue
                     if diff == 1:
                         step += 3.00
                     elif diff == 2:
