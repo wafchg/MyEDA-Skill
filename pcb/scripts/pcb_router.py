@@ -854,96 +854,90 @@ class BoardGridRouter:
             return [seg(px, py, gx, py), seg(gx, py, gx, gy)]
         return [seg(px, py, gx, gy)]
 
-    def _centred_neck(self, tracks: List[Dict[str, Any]], pad: Dict[str, Any],
-                      nid: int, width_mil: float, at_start: bool) -> None:
-        """把"焊盘中心 → 主干"的第一段改成精确沿焊盘中线走 0.35mm，再接回原主干。
+    def _centred_neck_both(self, tracks: List[Dict[str, Any]],
+                           src_pad: Dict[str, Any], dst_pad: Dict[str, Any],
+                           nid: int, width_mil: float) -> None:
+        """首尾焊盘的主干一次性对齐到焊盘中心线（单次遍历，避免两次矫正互相覆盖）。
 
-        网格 A* 只能从最近格点起步，导致主干横向偏 0.07mm。这里在落盘几何上把这段矫正：
-        主干的第一段被截断，前段换成从真实焊盘中心沿轴向伸出的直线。
-        只在几何合法时应用（异网铜/焊盘间距校验），否则保持原样。
+        对近焊盘的第一根"足够长正交主干"整根平移：从真实焊盘中心沿轴向走到底，
+        末端再补一段很短的横向 jog 接回原格点；首尾两端基于同一份原始列表计算。
         """
+        if not bool(self.spec.get("centredNeck", True)) or not tracks:
+            return
         neck = float(self.spec.get("padNeckMm", 0.35))
-        if not tracks or neck <= 0:
+
+        def find_trunk(pad: Dict[str, Any], at_start: bool):
+            px, py = float(pad["x"]), float(pad["y"])
+            order = range(len(tracks)) if at_start else range(len(tracks) - 1, -1, -1)
+            for k in order:
+                t = tracks[k]
+                if min(math.hypot(t["x1"] - px, t["y1"] - py),
+                       math.hypot(t["x2"] - px, t["y2"] - py)) > 0.22:
+                    continue
+                L = math.hypot(t["x2"] - t["x1"], t["y2"] - t["y1"])
+                if L < neck + 0.15:
+                    continue
+                dx, dy = t["x2"] - t["x1"], t["y2"] - t["y1"]
+                if abs(dx) > 1e-6 and abs(dy) > 1e-6:   # 只矫正正交主干
+                    continue
+                d1 = math.hypot(t["x1"] - px, t["y1"] - py)
+                d2 = math.hypot(t["x2"] - px, t["y2"] - py)
+                near = (t["x1"], t["y1"]) if d1 <= d2 else (t["x2"], t["y2"])
+                far = (t["x2"], t["y2"]) if d1 <= d2 else (t["x1"], t["y1"])
+                ux, uy = (far[0] - near[0]) / L, (far[1] - near[1]) / L
+                axis_end = (px + ux * L, py + uy * L)
+                if math.hypot(axis_end[0] - far[0], axis_end[1] - far[1]) > 0.16:
+                    continue
+                return k, px, py, L, ux, uy, axis_end, far
+            return None
+
+        a = find_trunk(src_pad, True)
+        b = find_trunk(dst_pad, False)
+        if a is None and b is None:
             return
-        px, py = float(pad["x"]), float(pad["y"])
-        # 找到"紧邻焊盘的第一根足够长的正交主干"（中间可能有 0.12mm 的中心短桩）
-        idx = -1
-        for k in (range(len(tracks)) if at_start else range(len(tracks) - 1, -1, -1)):
-            t = tracks[k]
-            if min(math.hypot(t["x1"] - px, t["y1"] - py),
-                   math.hypot(t["x2"] - px, t["y2"] - py)) > 0.22:
-                continue
-            if math.hypot(t["x2"] - t["x1"], t["y2"] - t["y1"]) >= neck + 0.15:
-                idx = k
-                break
-        if idx < 0:
-            return
-        seg = tracks[idx]
-        d1 = math.hypot(seg["x1"] - px, seg["y1"] - py)
-        d2 = math.hypot(seg["x2"] - px, seg["y2"] - py)
-        near = (seg["x1"], seg["y1"]) if d1 <= d2 else (seg["x2"], seg["y2"])
-        far = (seg["x2"], seg["y2"]) if d1 <= d2 else (seg["x1"], seg["y1"])
-        dx, dy = far[0] - near[0], far[1] - near[1]
-        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
-            return
-        # 主干必须是正交段才做矫正
-        if abs(dx) > 1e-6 and abs(dy) > 1e-6:
-            return
-        L = math.hypot(dx, dy)
-        if L < neck + 0.10:
-            return
-        ux, uy = dx / L, dy / L
-        bend = (px + ux * neck, py + uy * neck)
-        # 接回点：在 far 端往回退，使它与 bend 构成一段不超过 0.25mm 的补偿段
-        join = (bend[0] + ux * min(0.2, L - neck - 0.02), bend[1] + uy * min(0.2, L - neck - 0.02))
-        # 精确几何校验：新走的两段不能压异网
+        # 同一根段不能被两端同时改：终点优先，起点让位
+        if a is not None and b is not None and a[0] == b[0]:
+            a = None
+
         hw = float(width_mil) * MIL_TO_MM / 2.0
-        layer_id = int(seg["layer"])
-        def clear(xa: float, ya: float, xb: float, yb: float) -> bool:
-            for nid2, tl in self.net_tracks.items():
-                if nid2 == nid:
-                    continue
-                for t in tl:
-                    if int(t["layer"]) != layer_id:
+        def clear(pair) -> bool:
+            _k, px, py, L, ux, uy, axis_end, _far = pair
+            layer_id = int(tracks[_k]["layer"])
+            for xa, ya, xb, yb in ((px, py, axis_end[0], axis_end[1]),
+                                   (axis_end[0], axis_end[1], _far[0], _far[1])):
+                for nid2, tl in self.net_tracks.items():
+                    if nid2 == nid:
                         continue
-                    hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
-                    if _seg_seg_dist(xa, ya, xb, yb, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + self.gnd_track_clearance_mm:
+                    for t in tl:
+                        if int(t["layer"]) != layer_id:
+                            continue
+                        hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
+                        if _seg_seg_dist(xa, ya, xb, yb, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + self.gnd_track_clearance_mm:
+                            return False
+                for p in self.all_pads:
+                    if p["netId"] == nid:
+                        continue
+                    if len(p["layers"]) == 1 and layer_id not in p["layers"]:
+                        continue
+                    if _seg_rect_dist(xa, ya, xb, yb, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) < hw + self.gnd_pad_clearance_mm:
                         return False
-            for p in self.all_pads:
-                if p["netId"] == nid:
-                    continue
-                if len(p["layers"]) == 1 and layer_id not in p["layers"]:
-                    continue
-                if _seg_rect_dist(xa, ya, xb, yb, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) < hw + self.gnd_pad_clearance_mm:
-                    return False
             return True
-        if not clear(px, py, bend[0], bend[1]) or not clear(bend[0], bend[1], join[0], join[1]):
-            return
-        # 截断原段：把 near 端移到 join，再把 join→far 保留
-        if at_start:
-            seg["x1"], seg["y1"] = join
-        else:
-            seg["x2"], seg["y2"] = join
-        new_segs = [
-            {"net": seg["net"], "layer": layer_id, "x1": px, "y1": py, "x2": bend[0], "y2": bend[1], "widthMil": width_mil},
-            {"net": seg["net"], "layer": layer_id, "x1": bend[0], "y1": bend[1], "x2": join[0], "y2": join[1], "widthMil": width_mil},
-        ]
-        # 删掉被替换的中心短桩（主干之前的那些最靠近 pad 的短段）
-        drop = 0
-        for k in (range(idx) if at_start else range(idx + 1, len(tracks))):
-            t = tracks[k]
-            if min(math.hypot(t["x1"] - px, t["y1"] - py),
-                   math.hypot(t["x2"] - px, t["y2"] - py)) <= 0.22:
-                drop += 1
-        if drop:
-            if at_start:
-                del tracks[:drop]
-            else:
-                del tracks[len(tracks) - drop:]
-        if at_start:
-            tracks[0:0] = new_segs
-        else:
-            tracks.extend(new_segs)
+
+        # 一次性重建：按原始索引倒序替换，避免下标漂移
+        edits = []
+        for pair in (a, b):
+            if pair is None or not clear(pair):
+                continue
+            k, px, py, L, ux, uy, axis_end, far = pair
+            seg = tracks[k]
+            edits.append((k, [
+                {"net": seg["net"], "layer": seg["layer"], "x1": px, "y1": py,
+                 "x2": axis_end[0], "y2": axis_end[1], "widthMil": width_mil},
+                {"net": seg["net"], "layer": seg["layer"], "x1": axis_end[0], "y1": axis_end[1],
+                 "x2": far[0], "y2": far[1], "widthMil": width_mil},
+            ]))
+        for k, repl in sorted(edits, key=lambda e: -e[0]):
+            tracks[k:k + 1] = repl
 
     def _stamp_path(
         self,
@@ -1032,10 +1026,8 @@ class BoardGridRouter:
                         ex0, ey0, dst_pad["x"], dst_pad["y"], width_mil,
                     ))
 
-        # 落盘前最后一步：把焊盘中心到主干的第一段精确对齐到焊盘中心线（两端都做）
-        if bool(self.spec.get("centredNeck", True)):
-            self._centred_neck(tracks, src_pad, nid, width_mil, True)
-            self._centred_neck(tracks, dst_pad, nid, width_mil, False)
+        # 落盘前最后一步：首尾焊盘主干一次性对齐到焊盘中心线
+        self._centred_neck_both(tracks, src_pad, dst_pad, nid, width_mil)
 
         # Deduplicate against already-stamped cells for this multi-pad net
         prev_core = set(self.net_core_cells.get(nid, ()))
