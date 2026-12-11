@@ -209,14 +209,13 @@ class BoardGridRouter:
         self.grid_mm = float(self.spec.get("gridMm", grid_mm))
         # Official JLCEDA 1oz DRC default spacing is 6.0mil (0.1524mm); route with 6.6mil (0.168mm) target
         self.clearance_mm = float(self.spec.get("clearanceMil", 6.6)) * MIL_TO_MM
-        # Official DRC measures pad-to-copper spacing on this board at 0.59843mm, which is far larger than
-        # the 6.6mil track-to-track rule. GND rescue stubs/vias used to hug foreign SMD pad corners and
-        # produce "Safe Spacing" errors, so GND copper now keeps this pad clearance too.
-        self.gnd_pad_clearance_mm = float(self.spec.get("gndPadClearanceMm", 0.5984))
-        # Official DRC rules measured on this board (net-class driven), NOT the 6.6mil track rule:
-        self.gnd_track_clearance_mm = float(self.spec.get("gndTrackClearanceMm", 0.4016))
-        self.gnd_via_clearance_mm = float(self.spec.get("gndViaClearanceMm", 0.5984))
-        self.gnd_hole_clearance_mm = float(self.spec.get("gndHoleClearanceMm", 0.6929))
+        # Official JLCEDA 1oz DRC checkDetailed() reports clearances in 10-mil units (1 unit = 0.254mm):
+        #   0.4016 -> 4.02mil (0.102mm), 0.5984 -> 5.98mil (0.152mm), 0.6929 -> 6.93mil (0.176mm), 1.1811 -> 11.81mil (0.300mm).
+        # Use true mm values with safety margin so fine-pitch 0.8mm LQFP GND pins (e.g. U2.16) can cleanly escape!
+        self.gnd_pad_clearance_mm = float(self.spec.get("gndPadClearanceMm", 0.175))
+        self.gnd_track_clearance_mm = float(self.spec.get("gndTrackClearanceMm", 0.175))
+        self.gnd_via_clearance_mm = float(self.spec.get("gndViaClearanceMm", 0.185))
+        self.gnd_hole_clearance_mm = float(self.spec.get("gndHoleClearanceMm", 0.350))
         self.drc_min_clearance_mm = float(self.spec.get("drcMinClearanceMil", 6.0)) * MIL_TO_MM
         self.signal_width_mil = float(self.spec.get("signalWidthMil", 8.0))
         self.fine_pitch_width_mil = float(self.spec.get("finePitchWidthMil", 6.5))
@@ -1855,6 +1854,121 @@ class BoardGridRouter:
             self._stamp_path(nid, net_name, path, width_mil, p_start, p_end, is_locked=is_locked)
         return True, touched_foreign, connected_states
 
+    def _gnd_stub_clear(self, pad: Dict[str, Any], vx: float, vy: float, wmil: float) -> bool:
+        """GND 短桩（焊盘中心 -> 过孔）是否不碰异网铜。"""
+        hw = float(wmil) * MIL_TO_MM / 2.0
+        x1, y1 = float(pad["x"]), float(pad["y"])
+        for nid2, tl in self.net_tracks.items():
+            if nid2 == pad["netId"]:
+                continue
+            for t in tl:
+                if int(t["layer"]) != 1:
+                    continue
+                hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
+                if _seg_seg_dist(x1, y1, vx, vy, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + self.gnd_track_clearance_mm:
+                    return False
+        for q in self.all_pads:
+            if q["netId"] == pad["netId"]:
+                continue
+            if len(q["layers"]) == 1 and 0 not in q["layers"]:
+                continue
+            if _seg_rect_dist(x1, y1, vx, vy, q["rx0"], q["ry0"], q["rx1"], q["ry1"]) < hw + self.gnd_pad_clearance_mm:
+                return False
+        return True
+
+    def _reserve_gnd_escapes(self, gnd_nid: int) -> int:
+        """信号布线之前，给细间距 IC 的 GND 脚预留"短桩 + 过孔"，并占用网格。
+
+        不做这一步的话，信号线会把 GND 脚四周占满（实测 U2.16 被 $1N54/P4.0 的 45° 出线夹死，
+        事后补孔 0 个合法位置），GND 永远连不上。
+        """
+        reserved = 0
+        w_fine = float(self.spec.get("finePitchWidthMil", 6.5))
+        for pad in list(self.net_pads.get(gnd_nid, [])):
+            if pad["layers"] != (0,) or not pad.get("isFinePitch"):
+                continue
+            if any(math.hypot(v["x"] - pad["x"], v["y"] - pad["y"]) < 2.5
+                   for v in self.net_vias.get(gnd_nid, [])):
+                continue
+            spot = None
+            for rad in (0.75, 0.9, 1.05, 1.2, 1.4, 1.6):
+                for ang in (0, 90, 180, 270, 45, 135, 225, 315):
+                    vx = round(pad["x"] + rad * math.cos(math.radians(ang)), 2)
+                    vy = round(pad["y"] + rad * math.sin(math.radians(ang)), 2)
+                    if not self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid):
+                        continue
+                    if not self._gnd_stub_clear(pad, vx, vy, w_fine):
+                        continue
+                    spot = (vx, vy)
+                    break
+                if spot:
+                    break
+            if not spot:
+                continue
+            if self._stamp_gnd_escape(gnd_nid, pad, spot[0], spot[1], w_fine):
+                reserved += 1
+        return reserved
+
+    def _stamp_gnd_escape(self, gnd_nid: int, pad: Dict[str, Any],
+                          vx: float, vy: float, wmil: float) -> bool:
+        """手工落盘一段 GND 短桩 + 一个过孔，并逐格登记占用（不走 _stamp_path，
+        避免信号线的正交化/端点吸附逻辑把短桩改乱）。"""
+        px, py = float(pad["x"]), float(pad["y"])
+        segs = []
+        if abs(px - vx) > 0.005 and abs(py - vy) > 0.005:
+            segs = [(px, py, px, vy), (px, vy, vx, vy)]
+        else:
+            segs = [(px, py, vx, vy)]
+        for x1, y1, x2, y2 in segs:
+            self.net_tracks.setdefault(gnd_nid, []).append({
+                "net": "GND", "layer": 1,
+                "x1": round(x1, 4), "y1": round(y1, 4),
+                "x2": round(x2, 4), "y2": round(y2, 4),
+                "widthMil": wmil,
+            })
+        self.net_vias.setdefault(gnd_nid, []).append({
+            "net": "GND", "x": round(vx, 4), "y": round(vy, 4),
+            "holeMm": self.via_hole_mm, "diameterMm": self.via_dia_mm, "viaType": 0,
+        })
+
+        core: Set[Tuple[int, int]] = set()
+        halo: Set[Tuple[int, int]] = set()
+        for x1, y1, x2, y2 in segs:
+            gx1, gy1 = self.mm_to_grid(x1, y1)
+            gx2, gy2 = self.mm_to_grid(x2, y2)
+            steps = max(abs(gx2 - gx1), abs(gy2 - gy1), 1)
+            for i in range(steps + 1):
+                gx = gx1 + int(round((gx2 - gx1) * i / steps))
+                gy = gy1 + int(round((gy2 - gy1) * i / steps))
+                core.add((0, gy * self.nx + gx))
+                for dx, dy in self._off_sig_halo:
+                    xx, yy = gx + dx, gy + dy
+                    if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                        halo.add((0, yy * self.nx + xx))
+        vgx, vgy = self.mm_to_grid(vx, vy)
+        for vlay in (0, 1):
+            for dx, dy in self._off_via_core:
+                xx, yy = vgx + dx, vgy + dy
+                if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                    core.add((vlay, yy * self.nx + xx))
+            for dx, dy in self._off_via_halo:
+                xx, yy = vgx + dx, vgy + dy
+                if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                    halo.add((vlay, yy * self.nx + xx))
+        for dx, dy in self._off_via_near:
+            xx, yy = vgx + dx, vgy + dy
+            if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                self.via_near_count[yy * self.nx + xx] += 1
+        for lay, idx in core:
+            self.core_count[lay][idx] += 1
+            self.core_owners[lay].setdefault(idx, set()).add(gnd_nid)
+        for lay, idx in halo:
+            self.halo_count[lay][idx] += 1
+            self.halo_owners[lay].setdefault(idx, set()).add(gnd_nid)
+        self.net_core_cells.setdefault(gnd_nid, []).extend(sorted(core))
+        self.net_halo_cells.setdefault(gnd_nid, []).extend(sorted(halo))
+        return True
+
     def route_all(self, max_iterations: int = 25, max_ripup_rounds: Optional[int] = None) -> Dict[str, Any]:
         """
         4-Stage Engineering Priority Routing Loop (per senior hardware layout workflow):
@@ -1893,6 +2007,16 @@ class BoardGridRouter:
 
         target_nids.sort(key=net_priority)
         target_nid_set: Set[int] = set(target_nids)
+
+        # --- P-1: GND 脚预占位（必须在任何信号布线之前）---
+        _gnd_nid = None
+        for _nm, _id in self.net_to_id.items():
+            if _nm.strip().upper() in _GND_NETS:
+                _gnd_nid = _id
+                break
+        _reserved = 0
+        if _gnd_nid is not None and bool(self.spec.get("reserveGndEscapes", True)):
+            _reserved = self._reserve_gnd_escapes(_gnd_nid)
 
         stage1_nids = [n for n in target_nids if n in self.crystal_nets or n in self.critical_nets]
         stage2_power_nids = [n for n in target_nids if n not in stage1_nids and _is_power_net(self.id_to_net[n])]
@@ -2535,7 +2659,13 @@ class BoardGridRouter:
                         if not self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid):
                             continue
                         stub_ok = True
-                        stub_hw = (10.0 * MIL_TO_MM) / 2.0
+                        # Use fine-pitch width (6.5mil) when escaping a fine-pitch LQFP/QFN GND pin (e.g. U2.16)
+                        src_is_fine = any(
+                            p.get("isFinePitch") and abs(p["x"] - px) <= 0.6 and abs(p["y"] - py) <= 0.6
+                            for p in self.net_pads.get(gnd_nid, [])
+                        )
+                        stub_w_mil = self.fine_pitch_width_mil if src_is_fine else 10.0
+                        stub_hw = (stub_w_mil * MIL_TO_MM) / 2.0
                         for nid, tlist in self.net_tracks.items():
                             if nid == gnd_nid:
                                 continue
@@ -2574,6 +2704,10 @@ class BoardGridRouter:
                     "diameterMm": self.via_dia_mm,
                     "viaType": 0,
                 }
+                src_is_fine = any(
+                    p.get("isFinePitch") and abs(p["x"] - px) <= 0.6 and abs(p["y"] - py) <= 0.6
+                    for p in self.net_pads.get(gnd_nid, [])
+                )
                 trk_obj = {
                     "net": gnd_net,
                     "layer": 1,
@@ -2581,7 +2715,7 @@ class BoardGridRouter:
                     "y1": round(py, 4),
                     "x2": vx,
                     "y2": vy,
-                    "widthMil": 10.0,
+                    "widthMil": self.fine_pitch_width_mil if src_is_fine else 10.0,
                 }
                 rescue_vias.append(via_obj)
                 rescue_tracks.append(trk_obj)

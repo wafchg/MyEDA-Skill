@@ -280,7 +280,7 @@ def run_route(
         # 1. Resolve current PCB & pull fresh post-layout pad truth
         pcb_info = client.invoke_js(
             sid,
-            "const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || []; if (!pcbs.length) throw new Error('NO_PCB'); return pcbs[0];",
+            "for (let i = 0; i < 20; i++) { const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || []; if (pcbs.length) return pcbs[0]; await new Promise(r => setTimeout(r, 800)); } throw new Error('NO_PCB');",
         )
         pcb_uuid = str(pcb_info["uuid"])
         truth = pull_pcb_truth(client, sid, pcb_uuid)
@@ -490,7 +490,7 @@ def run_silkscreen(
 
         pcb_info = client.invoke_js(
             sid,
-            "const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || []; if (!pcbs.length) throw new Error('NO_PCB'); return pcbs[0];",
+            "for (let i = 0; i < 20; i++) { const pcbs = (await eda.dmt_Pcb.getAllPcbsInfo()) || []; if (pcbs.length) return pcbs[0]; await new Promise(r => setTimeout(r, 800)); } throw new Error('NO_PCB');",
         )
         pcb_uuid = str(pcb_info["uuid"])
         truth = pull_pcb_truth(client, sid, pcb_uuid)
