@@ -675,8 +675,8 @@ class BoardGridRouter:
 
             gy, gx = divmod(idx, nx)
 
-            # 8-direction same-layer neighbors
-            for d_i in range(8):
+            # 4 向正交（orthoOnly）或 8 向 45°
+            for d_i in (0, 2, 4, 6) if bool(self.spec.get("orthoOnly", False)) else range(8):
                 ddx, ddy, dcost = dirs8[d_i]
                 nx_i = gx + ddx
                 ny_i = gy + ddy
@@ -1239,6 +1239,26 @@ class BoardGridRouter:
             w = float(t["widthMil"])
             dxy = 0.0
             q = None
+            if bool(self.spec.get("orthoOnly", False)):
+                # 正交模式：中心出线后走 L 形两段（直角），不做 45 斜接
+                if abs(fx - ex) < 0.02 and abs(ex - px) > 0.02:
+                    q = (ex, ey)
+                elif abs(fy - ey) < 0.02 and abs(ey - py) > 0.02:
+                    q = (ex, ey)
+                else:
+                    st["skip"] += 1
+                    continue
+                if not self._seg_free_mm(px, py, q[0], q[1], nid, lay, w, clr=clr):
+                    st["skip"] += 1
+                    continue
+                if end == 0:
+                    t["x1"], t["y1"] = q
+                else:
+                    t["x2"], t["y2"] = q
+                segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
+                             "x2": q[0], "y2": q[1], "widthMil": w})
+                st["centered"] += 1
+                continue
             if abs(fx - ex) < 0.02:            # 原段竖直 → 在对齐焊盘中心 x 的位置折一次
                 dxy = abs(ex - px)
                 if dxy < 0.02:
@@ -1957,6 +1977,15 @@ class BoardGridRouter:
         sx = 1 if gx1 > gx else (-1 if gx1 < gx else 0)
         sy = 1 if gy1 > gy else (-1 if gy1 < gy else 0)
         path: List[Tuple[int, int, int]] = [(0, gx, gy)]
+        if bool(self.spec.get("orthoOnly", False)):
+            # 正交模式：先横后竖的 L 形，不用 45°
+            while gx != gx1:
+                gx += sx
+                path.append((0, gx, gy))
+            while gy != gy1:
+                gy += sy
+                path.append((0, gx, gy))
+            return path
         guard = 0
         while (gx != gx1 or gy != gy1) and guard < 4000:
             guard += 1
