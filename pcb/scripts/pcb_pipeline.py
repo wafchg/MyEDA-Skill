@@ -353,7 +353,7 @@ def run_route(
                         if abs(gx - px_mm) <= 0.8 and abs(gy - py_mm) <= 0.8:
                             unconn_gnd_pts.append((gx, gy))
                             break
-            if unconn_gnd_pts:
+            if unconn_gnd_pts and not bool(route_spec.get("skipGndRescue", False)):
                 r_tracks, r_vias = router.generate_rescue_gnd_vias(unconn_gnd_pts, gnd_net=gnd_net)
                 if r_tracks or r_vias:
                     apply_pcb_routing(client, sid, pcb_uuid, r_tracks, r_vias, clear_existing=False)
@@ -391,7 +391,7 @@ def run_route(
               orphan_via_ids = [
                   str(nc["obj1"])
                   for nc in post_sum["noConnections"]
-                  if nc.get("obj1Type") == "Via" and nc.get("obj1")
+                  if nc.get("obj1") and nc.get("obj1Type") in ("Via", "Track", "Line")
               ]
               if orphan_via_ids:
                 client.invoke_js(
@@ -400,12 +400,23 @@ def run_route(
 const ids = {json.dumps(orphan_via_ids)};
 const toDel = [];
 for (const id of ids) {{
-  const v = await eda.pcb_PrimitiveVia.get(id);
-  if (v && v.getState_ViaType && Number(v.getState_ViaType()) === 2) toDel.push(id);
+  let hit = false;
+  try {{
+    const v = await eda.pcb_PrimitiveVia.get(id);
+    if (v && v.getState_ViaType && Number(v.getState_ViaType()) === 2) hit = true;
+  }} catch (e) {{}}
+  if (!hit) {{
+    try {{
+      const t = await eda.pcb_PrimitiveLine.get(id);
+      if (t) hit = true;
+    }} catch (e) {{}}
+  }}
+  if (hit) toDel.push(id);
 }}
 if (toDel.length) {{
   for (const did of toDel) {{
     try {{ await eda.pcb_PrimitiveVia.delete(did); }} catch (e) {{}}
+    try {{ await eda.pcb_PrimitiveLine.delete(did); }} catch (e) {{}}
   }}
   await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 }}
@@ -431,7 +442,7 @@ return toDel.length;
                   gnd_net=gnd_net,
                   max_radius_mm=5.5,
                   force_astar=True,
-                  th_only=True,
+                  th_only=(_repair_round < 1),
               )
               if not (r2_tracks or r2_vias):
                   break

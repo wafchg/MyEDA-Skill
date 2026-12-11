@@ -32,6 +32,8 @@ MIL_TO_MM = 0.0254
 MM_TO_MIL = 39.37007874015748
 
 # 8 directions: (dx, dy, step_cost)
+_GND_NAMES = {"GND", "AGND", "DGND", "GNDA", "GNDD", "GND_REF", "PGND", "VSS"}
+
 _DIRS8: Tuple[Tuple[int, int, float], ...] = (
     (1, 0, 1.0),
     (1, 1, 1.41421356),
@@ -427,6 +429,7 @@ class BoardGridRouter:
                 half_h = ph / 2.0
                 # Signal halo (0.245mm for fine-pitch so tracks NEVER cut diagonally across adjacent LQFP pins!)
                 halo_mm = 0.245 if (is_fine and min(pw, ph) <= 0.60) else (0.105 + self.clearance_mm)
+
                 # 个别焊盘自带更严的间距属性（官方 DRC 报 0.5984）。把这些坐标写进 route_spec 的
                 # strictPads，布线阶段就加宽禁布环，走线自然绕开，不必事后挪线。
                 for _sp in (self.spec.get("strictPads") or []):
@@ -531,8 +534,14 @@ class BoardGridRouter:
         is_power: bool = False,
         target_states: Optional[Set[int]] = None,
         max_expansions: int = 24000,
+        strict45: Optional[bool] = None,
     ) -> Optional[List[Tuple[int, int, int]]]:
         """Ultra-fast flat-array 8-direction 2-layer A* (zero dict/set overhead in hot loop)."""
+        # 走线角度铁律（用户硬约束）：只允许 直行 / 45°(内角135°钝角)。
+        # 90° 直角、135° 转向(内角45°锐角)、180° 回头一律在 A* 里硬禁；
+        # 只有降级重试（relaxed_via）才允许 90°，用来兜住实在布不通的网络。
+        if strict45 is None:
+            strict45 = bool(self.spec.get("strict45", False))
         nx = self.nx
         ny = self.ny
         size = self.size
@@ -721,12 +730,14 @@ class BoardGridRouter:
                     diff = abs(prev_d - d_i)
                     if diff > 4:
                         diff = 8 - diff
-                    # 硬约束：禁止锐角（135°/180° 转向）——只允许直行、45°、90°
+                    # 硬约束：禁止锐角（135°/180° 转向）；strict45 下连 90° 直角也禁，只留 45° 折角
                     if diff >= 3:
                         continue
                     if diff == 1:
                         step += 3.00
                     elif diff == 2:
+                        if strict45:
+                            continue
                         step += 8.0
                     else:
                         step += 20.0
@@ -1013,9 +1024,9 @@ class BoardGridRouter:
                         xx, yy = vgx + dx, vgy + dy
                         if 0 <= xx < self.nx and 0 <= yy < self.ny:
                             halo_seen.add((vlay, yy * self.nx + xx))
-                tracks.extend(self._simplify_run(net_name, path[seg_start:i], width_mil))
+                tracks.extend(self._simplify_run(net_name, path[seg_start:i], width_mil, nid))
                 seg_start = i
-        tracks.extend(self._simplify_run(net_name, path[seg_start:], width_mil))
+        tracks.extend(self._simplify_run(net_name, path[seg_start:], width_mil, nid))
 
         # 走线端点直接落在焊盘中心。终点桩必须做几何校验：
         # 撞到异网铜就不补（宁可留 0.06mm 微间隙，也不能让整网布不通 / DRC 炸）。
@@ -1032,14 +1043,14 @@ class BoardGridRouter:
                         if int(t["layer"]) != lay:
                             continue
                         hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
-                        if _seg_seg_dist(x1, y1, x2, y2, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + self.gnd_track_clearance_mm:
+                        if _seg_seg_dist(x1, y1, x2, y2, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + c_t:
                             return False
                 for p in self.all_pads:
                     if p["netId"] == nid:
                         continue
                     if len(p["layers"]) == 1 and lay not in p["layers"]:
                         continue
-                    if _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) < hw + self.gnd_pad_clearance_mm:
+                    if _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) < hw + c_p:
                         return False
                 return True
 
@@ -1084,11 +1095,452 @@ class BoardGridRouter:
         if via_near_added:
             self.net_via_near_cells.setdefault(nid, []).extend(via_near_added)
 
+    def _seg_free_mm(self, x1: float, y1: float, x2: float, y2: float,
+                     nid: int, layer_id: int, wmil: float,
+                     clr: Optional[float] = None) -> bool:
+        """mm 级：这段直线是否不与异网铜冲突（短段消除 / 拐角整形时的安全校验）。
+
+        clr 给定时用该间距（整形用设计间距，不是 GND 专用的放宽值）。
+        """
+        hw = float(wmil) * MIL_TO_MM / 2.0
+        c_t = self.gnd_track_clearance_mm if clr is None else clr
+        c_p = self.gnd_pad_clearance_mm if clr is None else clr
+        c_v = self.gnd_via_clearance_mm if clr is None else clr
+        for nid2, tl in self.net_tracks.items():
+            if nid2 == nid:
+                continue
+            for t in tl:
+                if int(t["layer"]) != layer_id:
+                    continue
+                hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
+                if _seg_seg_dist(x1, y1, x2, y2, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + c_t:
+                    return False
+        for p in self.all_pads:
+            if p["netId"] == nid:
+                continue
+            if len(p["layers"]) == 1 and (layer_id - 1) not in p["layers"]:
+                continue
+            if _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) < hw + c_p:
+                return False
+        for nid2, vl in self.net_vias.items():
+            if nid2 == nid:
+                continue
+            for v in vl:
+                if _pt_seg_dist(float(v["x"]), float(v["y"]), x1, y1, x2, y2) < hw + self.via_dia_mm / 2.0 + c_v:
+                    return False
+        return True
+
+    def _near_own_pad(self, nid: int, x: float, y: float, layer_id: int, r: float = 0.35) -> bool:
+        """该点是否靠本网某个焊盘很近（焊盘出线区，交给居中整形，别在这里改角）。"""
+        for p in self.all_pads:
+            if p["netId"] != nid:
+                continue
+            if len(p["layers"]) == 1 and (layer_id - 1) not in p["layers"]:
+                continue
+            if math.hypot(x - float(p["x"]), y - float(p["y"])) <= r:
+                return True
+        return False
+
+    def _at_own_via(self, nid: int, x: float, y: float) -> bool:
+        """该点是否落在本网络的过孔上（换层转向，不是走线拐角，豁免角度规则）。"""
+        r = self.via_dia_mm / 2.0 + 0.02
+        for v in self.net_vias.get(nid, []):
+            if math.hypot(x - float(v["x"]), y - float(v["y"])) <= r:
+                return True
+        return False
+
+    def _in_own_pad(self, nid: int, x: float, y: float, layer_id: int) -> bool:
+        """该点是否落在本网络自己的焊盘铜内（焊盘内的折角是合法的，无需整形）。"""
+        for p in self.all_pads:
+            if p["netId"] != nid:
+                continue
+            if len(p["layers"]) == 1 and (layer_id - 1) not in p["layers"]:
+                continue
+            if p["rx0"] - 1e-6 <= x <= p["rx1"] + 1e-6 and p["ry0"] - 1e-6 <= y <= p["ry1"] + 1e-6:
+                return True
+        return False
+
+    def _center_pad_exits(self) -> Dict[str, int]:
+        """硬约束：走线必须从焊盘正中线引出/进入。
+
+        网格 0.2mm 与焊盘中心（任意 mm 坐标）对不齐，最大偏 0.1mm。做法：把焊盘内
+        那一小段（焊盘中心附近的端点 E → 远端点 F）整体换成「焊盘中心 P → 45° 折点 Q → F」，
+        只留一个 135° 钝角，且新段基本落在自家焊盘铜里，不引入新的间距问题。
+        """
+        if not bool(self.spec.get("centerPadExits", True)):
+            return {"centered": 0, "skip": 0}
+        st = {"centered": 0, "skip": 0}
+        clr = self.clearance_mm * 0.85
+
+        for pad in self.all_pads:
+            nid = pad.get("netId")
+            if nid is None:
+                continue
+            segs = self.net_tracks.get(nid)
+            if not segs:
+                continue
+            lay = 1 if 0 in pad["layers"] else 2
+            px, py = float(pad["x"]), float(pad["y"])
+
+            best = None
+            for si, t in enumerate(segs):
+                if int(t["layer"]) != lay:
+                    continue
+                for end in (0, 1):
+                    ex = t["x1"] if end == 0 else t["x2"]
+                    ey = t["y1"] if end == 0 else t["y2"]
+                    if abs(ex - px) > 0.13 or abs(ey - py) > 0.13:
+                        continue
+                    d = math.hypot(ex - px, ey - py)
+                    if best is None or d < best[0]:
+                        best = (d, si, end, ex, ey)
+            if best is None:
+                continue
+            dist0, si, end, ex, ey = best
+            if dist0 <= 0.02:
+                st["centered"] += 1
+                continue
+
+            t = segs[si]
+            fx, fy = (t["x2"], t["y2"]) if end == 0 else (t["x1"], t["y1"])
+            seglen = math.hypot(fx - ex, fy - ey)
+            # 安全保护：若该端点处还有别的段/过孔共用（多分支汇合点），改它会让别的段悬空 -> 跳过
+            _shared = 0
+            for _t2 in segs:
+                if int(_t2["layer"]) != lay or _t2 is t:
+                    continue
+                for _e in (0, 1):
+                    _x = _t2["x1"] if _e == 0 else _t2["x2"]
+                    _y = _t2["y1"] if _e == 0 else _t2["y2"]
+                    if abs(_x - ex) <= 0.02 and abs(_y - ey) <= 0.02:
+                        _shared += 1
+            if _shared or self._at_own_via(nid, ex, ey):
+                st["skip"] += 1
+                continue
+            if seglen < 0.12:
+                st["skip"] += 1
+                continue
+            w = float(t["widthMil"])
+            dxy = 0.0
+            q = None
+            if abs(fx - ex) < 0.02:            # 原段竖直 → 在对齐焊盘中心 x 的位置折一次
+                dxy = abs(ex - px)
+                if dxy < 0.02:
+                    st["centered"] += 1
+                    continue
+                if seglen < dxy + 0.05:
+                    st["skip"] += 1
+                    continue
+                q = (ex, py + (1.0 if fy > ey else -1.0) * dxy)
+            elif abs(fy - ey) < 0.02:          # 原段水平 → 对齐焊盘中心 y
+                dxy = abs(ey - py)
+                if dxy < 0.02:
+                    st["centered"] += 1
+                    continue
+                if seglen < dxy + 0.05:
+                    st["skip"] += 1
+                    continue
+                q = (px + (1.0 if fx > ex else -1.0) * dxy, ey)
+            else:                              # 原段是 45° 斜段 → 投影到该线上
+                if abs(abs(fx - ex) - abs(fy - ey)) > 0.02:
+                    st["skip"] += 1
+                    continue
+                k = (fy - ey) / (fx - ex)
+                proj = (px - ex) / (fx - ex)
+                if not (-0.6 <= proj < 0.98):
+                    st["skip"] += 1
+                    continue
+                q = (px, ey + (px - ex) * k)
+                if math.hypot(q[0] - px, q[1] - py) < 0.03:
+                    st["centered"] += 1
+                    continue
+                if math.hypot(q[0] - ex, q[1] - ey) > 0.30:
+                    st["skip"] += 1
+                    continue
+                # 允许把斜段沿自身方向"延长"到 q（q 在 E 之前时），再补一段从中心的直桩
+                if end == 0:
+                    t["x1"], t["y1"] = q
+                else:
+                    t["x2"], t["y2"] = q
+                segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
+                             "x2": q[0], "y2": q[1], "widthMil": w})
+                st["centered"] += 1
+                continue
+
+            if not self._seg_free_mm(px, py, q[0], q[1], nid, lay, w, clr=clr):
+                st["skip"] += 1
+                continue
+            if not self._seg_free_mm(q[0], q[1], fx, fy, nid, lay, w, clr=clr):
+                st["skip"] += 1
+                continue
+            # E→F 换成 P→Q 与 Q→F
+            if end == 0:
+                t["x1"], t["y1"] = q
+            else:
+                t["x2"], t["y2"] = q
+            segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
+                         "x2": q[0], "y2": q[1], "widthMil": w})
+            st["centered"] += 1
+        return st
+
+    def _corner_violations(self) -> Dict[int, int]:
+        """逐网络审计铜箔图中的直角/锐角（焊盘铜内的折角豁免）。返回 nid -> 违规处数。"""
+        KEY = 1000.0
+        out: Dict[int, int] = {}
+        for nid, tlist in self.net_tracks.items():
+            if not tlist:
+                continue
+            n_bad = 0
+            for lay in sorted({int(t["layer"]) for t in tlist}):
+                inc: Dict[Any, List[Any]] = {}
+                for t in tlist:
+                    if int(t["layer"]) != lay:
+                        continue
+                    a = (round(t["x1"] * KEY), round(t["y1"] * KEY))
+                    b = (round(t["x2"] * KEY), round(t["y2"] * KEY))
+                    if a == b:
+                        continue
+                    L = math.hypot(b[0] - a[0], b[1] - a[1])
+                    ua = ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
+                    ub = (-ua[0], -ua[1])
+                    inc.setdefault(a, []).append(ua)
+                    inc.setdefault(b, []).append(ub)
+                for v, vecs in inc.items():
+                    if len(vecs) < 2:
+                        continue
+                    if self._in_own_pad(nid, v[0] / KEY, v[1] / KEY, lay):
+                        continue
+                    if self._at_own_via(nid, v[0] / KEY, v[1] / KEY):
+                        continue
+                    for i in range(len(vecs)):
+                        for j in range(i + 1, len(vecs)):
+                            c = max(-1.0, min(1.0, vecs[i][0] * vecs[j][0] + vecs[i][1] * vecs[j][1]))
+                            a_deg = math.degrees(math.acos(c))
+                            if 5 <= a_deg <= 95:
+                                n_bad += 1
+            if n_bad:
+                out[nid] = n_bad
+        return out
+
+    def _legalize_corners(self) -> Dict[str, int]:
+        """拐角合法性整形（用户硬约束）：整板不允许直角、不允许锐角。
+
+        两类违规，两种改法，都只动"角"，端点与连通性不变：
+        1) 两段折角 θ<130°：斩角 —— 两条腿各退 d，中间用 45° 短段相连（θ=90 → 两个 135°）；
+        2) T/Y 汇合（3 段交于一点）出现锐角：重挂 —— 支线退 d，用 45° 短段并入主干另一侧，
+           使支线与主干成 135° 钝角。主干本身不动，电气连接保持。
+
+        每处改动都过 `_seg_free_mm` 精确校验（异网铜/焊盘/过孔），不合法就放弃并计数。
+        """
+        if not bool(self.spec.get("legalizeCorners", True)):
+            return {"chamfer": 0, "merge45": 0, "skip": 0}
+        base_d = float(self.spec.get("chamferMm", 0.30))
+        st = {"chamfer": 0, "merge45": 0, "skip": 0}
+        diag: List[str] = []
+        st["skip_at"] = diag
+
+        def unit(dx: float, dy: float):
+            L = math.hypot(dx, dy)
+            if L < 1e-9:
+                return None
+            return (dx / L, dy / L, L)
+
+        def ang(u, v):
+            c = max(-1.0, min(1.0, u[0] * v[0] + u[1] * v[1]))
+            return math.degrees(math.acos(c))
+
+        for nid in list(self.net_tracks.keys()):
+            name = self.id_to_net.get(nid, "?")
+            for lay in sorted({int(t["layer"]) for t in self.net_tracks[nid]}):
+                segs = [dict(t) for t in self.net_tracks[nid] if int(t["layer"]) == lay]
+                if len(segs) < 2:
+                    continue
+                wmil = float(segs[0]["widthMil"])
+                w_mm = wmil * MIL_TO_MM
+                # 斩角半径要与线宽相称，否则粗线上会变成"毛刺"而不是 45° 折角
+                d_base = max(base_d, 1.05 * w_mm)
+                d_min = max(0.2 * w_mm, 0.05)
+                added: List[Dict[str, Any]] = []
+
+                def vkey(x, y):
+                    return (round(x, 3), round(y, 3))
+
+                inc: Dict[Any, List[Any]] = {}
+                for si, t in enumerate(segs):
+                    for end in (0, 1):
+                        k = vkey(t["x1"], t["y1"]) if end == 0 else vkey(t["x2"], t["y2"])
+                        ref = (k)[0], (k)[1]
+                        inc.setdefault(ref, []).append((si, end))
+
+                for v, refs in sorted(inc.items()):
+                    if len(refs) < 2:
+                        continue
+                    vx, vy = float(v[0]), float(v[1])
+                    items = []
+                    for si, end in refs:
+                        t = segs[si]
+                        if end == 0:
+                            d = unit(t["x2"] - t["x1"], t["y2"] - t["y1"])
+                        else:
+                            d = unit(t["x1"] - t["x2"], t["y1"] - t["y2"])
+                        if d:
+                            items.append((si, end, d))
+                    if len(items) < 2:
+                        continue
+
+                    if len(items) == 2:
+                        (si1, e1, d1), (si2, e2, d2) = items[0], items[1]
+                        th = ang(d1, d2)
+                        if th >= 130 or th < 20:
+                            continue
+                        if self._in_own_pad(nid, vx, vy, lay) or self._at_own_via(nid, vx, vy) \
+                                or self._near_own_pad(nid, vx, vy, lay):
+                            st["in_pad"] = st.get("in_pad", 0) + 1
+                            continue
+                        # 微短腿（<0.26mm）：直接把两段并成一段，拐角彻底消失
+                        if min(d1[2], d2[2]) <= 0.26:
+                            _s1, _e1 = segs[si1], None
+                            _s2 = segs[si2]
+                            far1 = (_s1["x2"], _s1["y2"]) if e1 == 0 else (_s1["x1"], _s1["y1"])
+                            far2 = (_s2["x2"], _s2["y2"]) if e2 == 0 else (_s2["x1"], _s2["y1"])
+                            mdx, mdy = far2[0] - far1[0], far2[1] - far1[1]
+                            if (abs(mdx) < 1e-6 or abs(mdy) < 1e-6 or abs(abs(mdx) - abs(mdy)) < 0.02) \
+                                    and self._seg_free_mm(far1[0], far1[1], far2[0], far2[1], nid, lay, wmil, clr=self.clearance_mm):
+                                if e1 == 0:
+                                    _s1["x1"], _s1["y1"] = far2
+                                else:
+                                    _s1["x2"], _s1["y2"] = far2
+                                _s2["_drop"] = True
+                                st["micro_merge"] = st.get("micro_merge", 0) + 1
+                                continue
+
+                        # 斩角：半径逐级降级，先大后小
+                        p1 = p2 = None
+                        for fac in (1.0, 0.85, 0.7):
+                            d = min(d_base * fac, 0.45 * d1[2], 0.45 * d2[2])
+                            if d < d_min:
+                                diag.append("%s L%d (%.2f,%.2f) leg_short d=%.2f<%.2f" % (name, lay, vx, vy, d, d_min))
+                                continue
+                            q1 = (vx + d1[0] * d, vy + d1[1] * d)
+                            q2 = (vx + d2[0] * d, vy + d2[1] * d)
+                            if self._seg_free_mm(q1[0], q1[1], q2[0], q2[1], nid, lay, wmil, clr=self.clearance_mm):
+                                p1, p2 = q1, q2
+                                break
+                        if p1 is None:
+                            st["skip"] += 1
+                            if len(diag) < 12:
+                                diag.append("%s L%d (%.2f,%.2f) n2_clr th=%.0f" % (name, lay, vx, vy, th))
+                            continue
+                        t1 = segs[si1]
+                        if e1 == 0:
+                            t1["x1"], t1["y1"] = p1
+                        else:
+                            t1["x2"], t1["y2"] = p1
+                        t2 = segs[si2]
+                        if e2 == 0:
+                            t2["x1"], t2["y1"] = p2
+                        else:
+                            t2["x2"], t2["y2"] = p2
+                        added.append({"net": name, "layer": lay, "x1": p1[0], "y1": p1[1],
+                                      "x2": p2[0], "y2": p2[1], "widthMil": wmil})
+                        st["chamfer"] += 1
+                        continue
+
+                    # 3 段及以上：找主干对（~180°）与支线
+                    best = None
+                    for i in range(len(items)):
+                        for j in range(i + 1, len(items)):
+                            if ang(items[i][2], items[j][2]) >= 170:
+                                best = (items[i], items[j])
+                                break
+                        if best:
+                            break
+                    if not best:
+                        # 三通（Y 型，没有一条直的主干）：把夹角最小的一对，用 45° 斜段
+                        # 让其中一支落到另一支上（落点在段内部），使该处两角都变 135°；
+                        # 前提是剩下的那支与新主干之间本身已是钝角。
+                        pairs = []
+                        for ii in range(len(items)):
+                            for jj in range(ii + 1, len(items)):
+                                pairs.append((ang(items[ii][2], items[jj][2]), ii, jj))
+                        pairs.sort()
+                        done = False
+                        for _a, ii, jj in pairs:
+                            if _a >= 115:
+                                break
+                            ra, rb = items[ii], items[jj]
+                            # 长的一支当主干（落点要在段内）
+                            tA, tB = (ra, rb) if ra[2][2] >= rb[2][2] else (rb, ra)
+                            rest = [it for k, it in enumerate(items) if k not in (ii, jj)]
+                            if any(ang(it[2], tA[2]) < 115 for it in rest):
+                                continue
+                            h = min(d_base, 0.45 * tB[2][2], 0.45 * tA[2][2])
+                            if h < d_min:
+                                continue
+                            bx_, by_ = vx + tB[2][0] * h, vy + tB[2][1] * h
+                            qx_, qy_ = vx + tA[2][0] * h, vy + tA[2][1] * h
+                            if not self._seg_free_mm(bx_, by_, qx_, qy_, nid, lay, wmil, clr=self.clearance_mm):
+                                continue
+                            seg_tb = segs[tB[0]]
+                            if tB[1] == 0:
+                                seg_tb["x1"], seg_tb["y1"] = bx_, by_
+                            else:
+                                seg_tb["x2"], seg_tb["y2"] = bx_, by_
+                            added.append({"net": name, "layer": lay, "x1": bx_, "y1": by_,
+                                          "x2": qx_, "y2": qy_, "widthMil": wmil})
+                            st["ramp45"] = st.get("ramp45", 0) + 1
+                            done = True
+                            break
+                        if not done:
+                            st["skip"] += 1
+                            if len(diag) < 12:
+                                diag.append("%s L%d (%.2f,%.2f) y_skip n=%d" % (name, lay, vx, vy, len(items)))
+                        continue
+                    trunk = list(best)
+                    others = [it for it in items if it not in trunk]
+                    fixed = False
+                    for ob in others:
+                        if fixed:
+                            break
+                        for te in trunk:
+                            if ang(ob[2], te[2]) >= 110:
+                                continue     # 这支不是锐角对
+                            # 45° 重挂：支线退 d，斜段并入主干另一侧（-te 方向）
+                            sb, eb, db = ob
+                            seg_b = segs[sb]
+                            Lb = db[2]
+                            Lt = te[2][2]
+                            d = min(d_base, 0.45 * Lb, 0.45 * Lt)
+                            if d < d_min:
+                                st["skip"] += 1
+                                continue
+                            px, py = vx + db[0] * d, vy + db[1] * d
+                            qx, qy = vx - te[2][0] * d, vy - te[2][1] * d
+                            if not self._seg_free_mm(px, py, qx, qy, nid, lay, wmil, clr=self.clearance_mm):
+                                st["skip"] += 1
+                                continue
+                            if eb == 0:
+                                seg_b["x1"], seg_b["y1"] = px, py
+                            else:
+                                seg_b["x2"], seg_b["y2"] = px, py
+                            added.append({"net": name, "layer": lay, "x1": px, "y1": py,
+                                          "x2": qx, "y2": qy, "widthMil": wmil})
+                            st["merge45"] += 1
+                            fixed = True
+                            break
+
+                if added or any(t.get("_drop") for t in segs):
+                    keep = [t for t in self.net_tracks[nid] if int(t["layer"]) != lay]
+                    self.net_tracks[nid] = keep + [t for t in segs if not t.get("_drop")] + added
+
+        return st
+
     def _simplify_run(
         self,
         net_name: str,
         run: List[Tuple[int, int, int]],
         width_mil: float,
+        nid: int = -1,
     ) -> List[Dict[str, Any]]:
         if len(run) < 2:
             return []
@@ -1100,6 +1552,35 @@ class BoardGridRouter:
             if dx1 * dy2 != dy1 * dx2:
                 pts.append(run[i])
         pts.append(run[-1])
+
+        # 硬规则（用户）：拐弯前必须有足够长的直线段，禁止"引出一小段就拐"。
+        # 做法：反复把 < minSegMm 的短段与相邻段合并成一条直线（0/45/90 且几何合法）。
+        min_seg = float(self.spec.get("minSegMm", 0.5))
+        if min_seg > 0 and nid >= 0 and len(pts) > 2:
+            guard = 0
+            changed = True
+            while changed and guard < 60:
+                changed = False
+                guard += 1
+                i = 0
+                while i + 2 < len(pts):
+                    A, B, C = pts[i], pts[i + 1], pts[i + 2]
+                    if A[0] != B[0] or B[0] != C[0]:
+                        i += 1
+                        continue
+                    ax, ay = self.grid_to_mm(A[1], A[2])
+                    bx, by = self.grid_to_mm(B[1], B[2])
+                    cx, cy = self.grid_to_mm(C[1], C[2])
+                    lab = math.hypot(bx - ax, by - ay)
+                    lbc = math.hypot(cx - bx, cy - by)
+                    if lab < min_seg or lbc < min_seg:
+                        dx, dy = abs(cx - ax), abs(cy - ay)
+                        straight_ok = dx < 1e-6 or dy < 1e-6 or abs(dx - dy) < 0.02
+                        if straight_ok and self._seg_free_mm(ax, ay, cx, cy, nid, layer_id, width_mil):
+                            del pts[i + 1]
+                            changed = True
+                            continue
+                    i += 1
 
         out = []
         for a, b in zip(pts, pts[1:]):
@@ -1284,7 +1765,7 @@ class BoardGridRouter:
                 if int(t["layer"]) != layer_id:
                     continue
                 hwt = float(t["widthMil"]) * MIL_TO_MM / 2.0
-                if _seg_seg_dist(x1, y1, x2, y2, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + self.gnd_track_clearance_mm:
+                if _seg_seg_dist(x1, y1, x2, y2, t["x1"], t["y1"], t["x2"], t["y2"]) < hw + hwt + c_t:
                     return False
         for p in self.all_pads:
             if p["netId"] == nid:
@@ -1298,7 +1779,7 @@ class BoardGridRouter:
             if nid2 == nid:
                 continue
             for v in vl:
-                if _pt_seg_dist(float(v["x"]), float(v["y"]), x1, y1, x2, y2) < hw + self.via_dia_mm / 2.0 + self.gnd_via_clearance_mm:
+                if _pt_seg_dist(float(v["x"]), float(v["y"]), x1, y1, x2, y2) < hw + self.via_dia_mm / 2.0 + c_v:
                     return False
         return True
 
@@ -1359,6 +1840,8 @@ class BoardGridRouter:
         force_top_only: bool = False,
         relaxed_via: bool = False,
         direct_only: bool = False,
+        allow_right90: bool = False,
+        force_strict45: bool = False,
     ) -> Tuple[bool, Set[int]]:
         """
         Route all pairs of `nid` BEFORE stamping into global occupancy arrays so multi-pad nets
@@ -1418,6 +1901,7 @@ class BoardGridRouter:
                     is_power=is_power,
                     target_states=t_states,
                     max_expansions=22000,
+                    strict45=(True if force_strict45 else (not allow_right90)),
                 )
                 if top_path is not None:
                     dx = abs(p_start["gx"] - p_end["gx"])
@@ -1445,6 +1929,7 @@ class BoardGridRouter:
                     is_power=is_power,
                     target_states=t_states,
                     max_expansions=45000 if relaxed_via else 28000,
+                    strict45=(True if force_strict45 else (not allow_right90)),
                 )
 
             if path is None:
@@ -1752,20 +2237,27 @@ class BoardGridRouter:
                         if not any(self.edge_keepout[gy * self.nx + gx] for _l, gx, gy in cand_bus):
                             path = cand_bus
                 if path is None:
-                    path = self._astar_route_pair(
-                        nid=nid,
-                        src_pad=bp,
-                        dst_pad=guide_p,
-                        own_pad_states=own_states,
-                        allow_vias=not force_top_only,
-                    via_cost=via_cost,
-                    bottom_step_bias=bottom_bias,
-                    allow_negotiation=allow_negotiation,
-                    present_factor=present_factor,
-                    is_power=is_power_wide,
-                    target_states=connected_states,
-                    max_expansions=30000,
-                )
+                    # 优先"落到最近的焊盘铜里"：汇合点在焊盘内，既不会形成主干上的 T/Y 锐角，
+                    # 也符合"从焊盘中线进出"的规则；落不进焊盘再退回全铜箔目标。
+                    g_idx = guide_p["gy"] * self.nx + guide_p["gx"]
+                    pad_only_states = {lay * self.size + g_idx for lay in guide_p["layers"]}
+                    for _tg in (pad_only_states, connected_states):
+                        path = self._astar_route_pair(
+                            nid=nid,
+                            src_pad=bp,
+                            dst_pad=guide_p,
+                            own_pad_states=own_states,
+                            allow_vias=not force_top_only,
+                            via_cost=via_cost,
+                            bottom_step_bias=bottom_bias,
+                            allow_negotiation=allow_negotiation,
+                            present_factor=present_factor,
+                            is_power=is_power_wide,
+                            target_states=_tg,
+                            max_expansions=30000,
+                        )
+                        if path is not None:
+                            break
                 if path is None:
                     return False, set(), connected_states
                 pending_segments.append((path, bp, guide_p))
@@ -1877,12 +2369,17 @@ class BoardGridRouter:
         """
         reserved = 0
         w_fine = float(self.spec.get("finePitchWidthMil", 6.5))
+        allow_all = bool(self.spec.get("reserveAllGndEscapes", False))
         for pad in list(self.net_pads.get(gnd_nid, [])):
-            if pad["layers"] != (0,) or not pad.get("isFinePitch"):
+            if pad["layers"] != (0,):
+                continue
+            is_fine = bool(pad.get("isFinePitch"))
+            if not is_fine and not allow_all:
                 continue
             if any(math.hypot(v["x"] - pad["x"], v["y"] - pad["y"]) < 2.5
                    for v in self.net_vias.get(gnd_nid, [])):
                 continue
+            w_pad = w_fine if is_fine else float(self.spec.get("gndEscapeWidthMil", 12.0))
             spot = None
             for rad in (0.75, 0.9, 1.05, 1.2, 1.4, 1.6):
                 for ang in (0, 90, 180, 270, 45, 135, 225, 315):
@@ -1890,7 +2387,7 @@ class BoardGridRouter:
                     vy = round(pad["y"] + rad * math.sin(math.radians(ang)), 2)
                     if not self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid):
                         continue
-                    if not self._gnd_stub_clear(pad, vx, vy, w_fine):
+                    if not self._gnd_stub_clear(pad, vx, vy, w_pad):
                         continue
                     spot = (vx, vy)
                     break
@@ -1898,7 +2395,7 @@ class BoardGridRouter:
                     break
             if not spot:
                 continue
-            if self._stamp_gnd_escape(gnd_nid, pad, spot[0], spot[1], w_fine):
+            if self._stamp_gnd_escape(gnd_nid, pad, spot[0], spot[1], w_pad):
                 reserved += 1
         return reserved
 
@@ -2206,6 +2703,8 @@ class BoardGridRouter:
 
             for nid in failed_nids:
                 use_relaxed = it >= 3
+                # 45° 铁律最后才破：前 2 轮宁可绕远/多过孔，也不许 90° 直角
+                _r90 = it >= 3
                 # Try clean first (maybe previous rip-ups freed a channel!)
                 ok, _ = self._route_single_net(
                     nid,
@@ -2214,6 +2713,7 @@ class BoardGridRouter:
                     is_locked=(nid in self.crystal_nets),
                     force_top_only=False,
                     relaxed_via=use_relaxed,
+                    allow_right90=_r90,
                 )
                 if ok:
                     routed_nids.add(nid)
@@ -2227,6 +2727,7 @@ class BoardGridRouter:
                     is_locked=False,
                     force_top_only=False,
                     relaxed_via=use_relaxed,
+                    allow_right90=_r90,
                 )
                 if not ok_neg:
                     next_failed.append(nid)
@@ -2251,6 +2752,7 @@ class BoardGridRouter:
                     is_locked=(nid in self.crystal_nets),
                     force_top_only=False,
                     relaxed_via=use_relaxed,
+                    allow_right90=_r90,
                 )
                 if ok_clean:
                     routed_nids.add(nid)
@@ -2320,6 +2822,99 @@ class BoardGridRouter:
             except Exception as _exc:  # noqa: BLE001
                 stage_stats["p7_error"] = 1
 
+        # --- P8: 拐角合法性整形（禁止直角/锐角），只动角、不动端点与连通性 ---
+        try:
+            stage_stats.update({"p8_" + k: v for k, v in self._legalize_corners().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p8_error"] = 1
+        try:
+            stage_stats.update({"p8x_" + k: v for k, v in self._center_pad_exits().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p8x_error"] = 1
+
+        # --- P8.5: 审计 + 拒收重布 —— 只要某网络还残留直角/锐角，就作废这条网络，
+        # 用"只许 45°"的约束重新布一次，直到整板审计为零（用户要求的根治法）。---
+        for rnd in range(1, 4):
+            viol = self._corner_violations()
+            if not viol:
+                break
+            stage_stats["p8_round%d_viol_nets" % rnd] = len(viol)
+            fixed_any = False
+            for nid in sorted(viol):
+                if nid not in self.net_tracks:
+                    continue
+                self._rip_up_net(nid)
+                routed_nids.discard(nid)
+                ok_r = False
+                for attempt in range(3):
+                    ok_r, _ = self._route_single_net(
+                        nid,
+                        allow_negotiation=(attempt == 1),
+                        present_factor=1.0 + 0.6 * attempt,
+                        is_locked=(nid in self.crystal_nets),
+                        force_top_only=False,
+                        relaxed_via=(attempt >= 1),
+                        force_strict45=(attempt < 2),
+                    )
+                    if ok_r:
+                        break
+                if ok_r:
+                    routed_nids.add(nid)
+                    fixed_any = True
+                else:
+                    failed_nids = list(dict.fromkeys(failed_nids + [nid]))
+            try:
+                stage_stats.update({"p8r%d_" % rnd + k: v for k, v in self._legalize_corners().items()})
+            except Exception:  # noqa: BLE001
+                pass
+            if not fixed_any:
+                break
+
+        # --- P8.6: 重布后必定复核 DRC，不能让"整形/重布"把间距搞坏 ---
+        _drc_repair = self.check_continuous_drc()
+        for _rep in range(4):
+            if not _drc_repair:
+                break
+            _nets: Set[int] = set()
+            for v in _drc_repair:
+                if v["nidA"] in target_nid_set:
+                    _nets.add(v["nidA"])
+                if v["nidB"] in target_nid_set:
+                    _nets.add(v["nidB"])
+            _improved = False
+            for nid in sorted(_nets):
+                if nid not in routed_nids:
+                    continue
+                self._rip_up_net(nid)
+                routed_nids.discard(nid)
+                ok_r = False
+                for attempt in range(3):
+                    ok_r, _ = self._route_single_net(
+                        nid,
+                        allow_negotiation=(attempt == 1),
+                        present_factor=2.0 + _rep + 0.5 * attempt,
+                        is_locked=(nid in self.crystal_nets),
+                        relaxed_via=(attempt >= 1),
+                        force_strict45=(attempt < 2),
+                    )
+                    if ok_r:
+                        break
+                if ok_r:
+                    routed_nids.add(nid)
+                    _improved = True
+                else:
+                    failed_nids = list(dict.fromkeys(failed_nids + [nid]))
+            self._legalize_corners()
+            _drc_repair = self.check_continuous_drc()
+            stage_stats["p86_drc_repair_%d" % _rep] = len(_drc_repair)
+            if not _improved:
+                break
+
+        try:
+            stage_stats.update({"p9_" + k: v for k, v in self._center_pad_exits().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p9_error"] = 1
+
         last_drc = self.check_continuous_drc()
         overlap_nets, _ = self._find_grid_overlaps()
         all_tracks = [t for lst in self.net_tracks.values() for t in lst]
@@ -2329,7 +2924,7 @@ class BoardGridRouter:
         return {
             "ok": len(failed_nids) == 0 and len(last_drc) == 0,
             "totalRoutableNets": len(target_nids),
-            "routedNets": len(routed_nids),
+            "routedNets": len([n for n in target_nids if self.net_tracks.get(n)]),
             "failedNets": [self.id_to_net[n] for n in failed_nids],
             "skippedNets": sorted(self.skip_nets),
             "iterations": iterations_run,
