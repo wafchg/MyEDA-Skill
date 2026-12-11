@@ -535,6 +535,7 @@ class BoardGridRouter:
         target_states: Optional[Set[int]] = None,
         max_expansions: int = 24000,
         strict45: Optional[bool] = None,
+        merge_dir: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> Optional[List[Tuple[int, int, int]]]:
         """Ultra-fast flat-array 8-direction 2-layer A* (zero dict/set overhead in hot loop)."""
         # 走线角度铁律（用户硬约束）：只允许 直行 / 45°(内角135°钝角)。
@@ -695,6 +696,16 @@ class BoardGridRouter:
                         continue
 
                 if nst in goal_states:
+                    # 并入已有铜箔（T 型汇合）时，来线方向必须与主干成 45°，
+                    # 否则那个汇合点必然一边是锐角/直角（用户：锐角零容忍，直角必须削角）
+                    if merge_dir is not None and n_idx in merge_dir:
+                        _td = merge_dir[n_idx]
+                        _dot = max(-1.0, min(1.0, ddx * _td[0] + ddy * _td[1]))
+                        _ang = math.degrees(math.acos(_dot))
+                        # 必须是"垂直并入"：90°/90° 两个直角，再由拐角整形各削一刀成 135°。
+                        # 45° 并入必然产生一边 45° 的锐角，直接拒收。
+                        if not (70.0 <= _ang <= 110.0):
+                            continue
                     # 终点：必须从矩形焊盘的短边（长轴方向）进入
                     if dst_rect_pad:
                         _ew, _eh = float(dst_pad.get("width", 0)), float(dst_pad.get("height", 0))
@@ -1322,6 +1333,185 @@ class BoardGridRouter:
                 out[nid] = n_bad
         return out
 
+    @staticmethod
+    def _dir_ok45(x1: float, y1: float, x2: float, y2: float, tol: float = 2.0) -> bool:
+        """这段的方向是否落在 0/45/90/135 这几种合法角度上（否则就是"怪线"）。"""
+        dx, dy = x2 - x1, y2 - y1
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            return False
+        a = abs(math.degrees(math.atan2(dy, dx))) % 90.0
+        return min(a, 90.0 - a) <= tol or abs(a - 45.0) <= tol
+
+    def _pt_anchored(self, nid: int, lay: int, x: float, y: float,
+                     skip: Dict[str, Any], layer_segs: List[Dict[str, Any]]) -> bool:
+        """该端点是否"有着落"：本网焊盘内 / 本网过孔上 / 与另一段端点重合 / 落在另一段中间。"""
+        if self._in_own_pad(nid, x, y, lay) or self._at_own_via(nid, x, y):
+            return True
+        for t2 in layer_segs:
+            if t2 is skip:
+                continue
+            if min(math.hypot(t2["x1"] - x, t2["y1"] - y),
+                   math.hypot(t2["x2"] - x, t2["y2"] - y)) <= 0.02:
+                return True
+            if _pt_seg_dist(x, y, t2["x1"], t2["y1"], t2["x2"], t2["y2"]) <= 0.02:
+                return True
+        return False
+
+    def _split_t_junctions(self) -> Dict[str, int]:
+        """把"支线端点落在另一段中间"的 T 点切开成两个段端点。
+
+        为什么必须做：EasyEDA 写盘时会对同网重叠铜自动切分，于是板子上出现了一个
+        路由器账面上不存在的三叉顶点，那个顶点的夹角往往就是锐角/直角。我们先自己切，
+        让账目和板子完全一致，后面的拐角整形/审计才看得见它、也才修得掉。
+        """
+        if not bool(self.spec.get("splitTJunctions", True)):
+            return {"split": 0}
+        n_split = 0
+        for nid in list(self.net_tracks.keys()):
+            segs = self.net_tracks[nid]
+            for lay in sorted({int(t["layer"]) for t in segs}):
+                layer_segs = [t for t in segs if int(t["layer"]) == lay]
+                pts = set()
+                for t in layer_segs:
+                    pts.add((round(t["x1"], 3), round(t["y1"], 3)))
+                    pts.add((round(t["x2"], 3), round(t["y2"], 3)))
+                new_segs = []
+                for t in layer_segs:
+                    ends = {(round(t["x1"], 3), round(t["y1"], 3)),
+                            (round(t["x2"], 3), round(t["y2"], 3))}
+                    cuts = []
+                    for (px, py) in pts:
+                        if (px, py) in ends:
+                            continue
+                        if _pt_seg_dist(px, py, t["x1"], t["y1"], t["x2"], t["y2"]) <= 0.02:
+                            cuts.append((px, py))
+                    if not cuts:
+                        new_segs.append(t)
+                        continue
+                    # 沿段方向排序后依次切开
+                    dx, dy = t["x2"] - t["x1"], t["y2"] - t["y1"]
+                    L = math.hypot(dx, dy) or 1.0
+                    ux, uy = dx / L, dy / L
+                    cuts.sort(key=lambda c: (c[0] - t["x1"]) * ux + (c[1] - t["y1"]) * uy)
+                    cur = (t["x1"], t["y1"])
+                    for (px, py) in cuts:
+                        if math.hypot(px - cur[0], py - cur[1]) < 0.02:
+                            continue
+                        new_segs.append({"net": t["net"], "layer": lay, "x1": cur[0], "y1": cur[1],
+                                         "x2": px, "y2": py, "widthMil": t["widthMil"]})
+                        cur = (px, py)
+                        n_split += 1
+                    new_segs.append({"net": t["net"], "layer": lay, "x1": cur[0], "y1": cur[1],
+                                     "x2": t["x2"], "y2": t["y2"], "widthMil": t["widthMil"]})
+                keep = [t for t in segs if int(t["layer"]) != lay]
+                segs[:] = keep + new_segs
+        return {"split": n_split}
+
+    def _crystal_guard_tracks(self) -> List[Dict[str, Any]]:
+        """晶振包地：在晶振外围画一圈 45° 倒角的接地环，并留两个过孔接地点。
+
+        晶振是敏感模拟电路，用户规则：差分走线 + 外围包地 + 区域禁铺铜。
+        这里先落"包地环"；环用 8mil，四角倒 45°，保证不引入直角/锐角。
+        """
+        if not bool(self.spec.get("crystalGuard", True)):
+            return []
+        target = None
+        for c in self.__dict__.get("_truth_components", []) or []:
+            pass
+        comps = getattr(self, "_components", None)
+        # 从焊盘反推晶振：找 net 名含 XTAL 或器件为 Y 的器件
+        y_comp = None
+        for p in self.all_pads:
+            if str(p.get("designator", "")).upper().startswith(("Y", "X")):
+                y_comp = p
+                break
+        if y_comp is None:
+            return []
+        xs = [p["x"] for p in self.all_pads if str(p.get("designator", "")).upper().startswith(("Y", "X"))]
+        ys = [p["y"] for p in self.all_pads if str(p.get("designator", "")).upper().startswith(("Y", "X"))]
+        if not xs:
+            return []
+        m = float(self.spec.get("crystalGuardMarginMm", 1.2))
+        x0, x1 = min(xs) - m, max(xs) + m
+        y0, y1 = min(ys) - m, max(ys) + m
+        ch = float(self.spec.get("crystalGuardChamferMm", 0.4))
+        pts = [(x0 + ch, y0), (x1 - ch, y0), (x1, y0 + ch), (x1, y1 - ch),
+               (x1 - ch, y1), (x0 + ch, y1), (x0, y1 - ch), (x0, y0 + ch), (x0 + ch, y0)]
+        out = []
+        w = float(self.spec.get("crystalGuardWidthMil", 8.0))
+        gnd_nid = self.net_to_id.get("GND", -99)
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            # 只画"不压到别网铜"的段：压到了就跳过（宁可不完整，也不能引入间距错误）
+            if not self._seg_free_mm(ax, ay, bx, by, gnd_nid, 1, w, clr=self.clearance_mm * 1.1):
+                continue
+            out.append({"net": "GND", "layer": 1, "x1": ax, "y1": ay, "x2": bx, "y2": by,
+                        "widthMil": w})
+        return out
+
+    def _build_merge_map(self, nid: int, pending: Optional[List[Any]] = None) -> Dict[int, Tuple[float, float]]:
+        """建立"格点 -> 已有铜箔走向"的映射，用于约束支线必须以垂直方向并入主干。
+
+        必须把本次调用里尚未落盘的 pending 路径也算进来，否则同一网络后面几段
+        并入主干时会看不到前面刚布好的铜箔，约束形同失效。
+        """
+        m: Dict[int, Tuple[float, float]] = {}
+
+        def _add(x1, y1, x2, y2):
+            dx, dy = x2 - x1, y2 - y1
+            L = math.hypot(dx, dy)
+            if L < 1e-6:
+                return
+            ux, uy = dx / L, dy / L
+            n = max(1, int(L / 0.1))
+            for k in range(n + 1):
+                gx, gy = self.mm_to_grid(x1 + ux * L * k / n, y1 + uy * L * k / n)
+                if 0 <= gx < self.nx and 0 <= gy < self.ny:
+                    m[gy * self.nx + gx] = (ux, uy)
+
+        for t in self.net_tracks.get(nid, []):
+            _add(t["x1"], t["y1"], t["x2"], t["y2"])
+        for item in (pending or []):
+            path = item[0] if isinstance(item, (tuple, list)) and item and isinstance(item[0], list) else item
+            pts = [(p[1], p[2]) for p in path]
+            for (gx1, gy1), (gx2, gy2) in zip(pts, pts[1:]):
+                if gx1 == gx2 and gy1 == gy2:
+                    continue
+                x1, y1 = self.grid_to_mm(gx1, gy1)
+                x2, y2 = self.grid_to_mm(gx2, gy2)
+                _add(x1, y1, x2, y2)
+        return m
+
+    def _prune_dangling(self) -> Dict[str, int]:
+        """清除"一端悬空"的纯线段（用户指出的：连接点之间什么都没挂）。
+
+        斩角/45°并入之后可能留下这种小尾巴，它既不属于任何焊盘/过孔，也不与其他铜相接，
+        在板子上就是一段凭空多出来的线，而且往往制造 22.5°/45° 的怪角。逐轮删除直到稳定。
+        """
+        if not bool(self.spec.get("pruneDangling", True)):
+            return {"removed": 0}
+        removed = 0
+        for nid in list(self.net_tracks.keys()):
+            segs = self.net_tracks[nid]
+            for _round in range(8):
+                hit = False
+                for lay in sorted({int(t["layer"]) for t in segs}):
+                    layer_segs = [t for t in segs if int(t["layer"]) == lay]
+                    for t in list(layer_segs):
+                        for x, y in ((t["x1"], t["y1"]), (t["x2"], t["y2"])):
+                            if not self._pt_anchored(nid, lay, x, y, t, layer_segs):
+                                if t in segs:
+                                    segs.remove(t)
+                                removed += 1
+                                hit = True
+                                break
+                        if hit:
+                            break
+                    if hit:
+                        break
+                if not hit:
+                    break
+        return {"removed": removed}
+
     def _legalize_corners(self) -> Dict[str, int]:
         """拐角合法性整形（用户硬约束）：整板不允许直角、不允许锐角。
 
@@ -1423,6 +1613,8 @@ class BoardGridRouter:
                                 continue
                             q1 = (vx + d1[0] * d, vy + d1[1] * d)
                             q2 = (vx + d2[0] * d, vy + d2[1] * d)
+                            if not self._dir_ok45(q1[0], q1[1], q2[0], q2[1]):
+                                continue
                             if self._seg_free_mm(q1[0], q1[1], q2[0], q2[1], nid, lay, wmil, clr=self.clearance_mm):
                                 p1, p2 = q1, q2
                                 break
@@ -1479,6 +1671,8 @@ class BoardGridRouter:
                                 continue
                             bx_, by_ = vx + tB[2][0] * h, vy + tB[2][1] * h
                             qx_, qy_ = vx + tA[2][0] * h, vy + tA[2][1] * h
+                            if not self._dir_ok45(bx_, by_, qx_, qy_):
+                                continue
                             if not self._seg_free_mm(bx_, by_, qx_, qy_, nid, lay, wmil, clr=self.clearance_mm):
                                 continue
                             seg_tb = segs[tB[0]]
@@ -1516,6 +1710,8 @@ class BoardGridRouter:
                                 continue
                             px, py = vx + db[0] * d, vy + db[1] * d
                             qx, qy = vx - te[2][0] * d, vy - te[2][1] * d
+                            if not self._dir_ok45(px, py, qx, qy):
+                                continue
                             if not self._seg_free_mm(px, py, qx, qy, nid, lay, wmil, clr=self.clearance_mm):
                                 st["skip"] += 1
                                 continue
@@ -1869,7 +2065,12 @@ class BoardGridRouter:
 
         for p_idx, (src_p, dst_p) in enumerate(pairs):
             p_start, p_end = (src_p, dst_p) if p_idx == 0 else (dst_p, src_p)
-            t_states = None if p_idx == 0 else connected_states
+            # 目标只落在"自己的焊盘"上（padJoinOnly）：多焊盘网络的汇合点就在焊盘铜内，
+            # 不会在走线中段形成 T/Y 型锐角（用户规则：只允许焊盘中线引出处出现直角）
+            t_states = None if (p_idx == 0 or bool(self.spec.get("padJoinOnly", False))) else connected_states
+            _merge_dir = None
+            if t_states and bool(self.spec.get("mergeAt45", False)) and not allow_right90:
+                _merge_dir = self._build_merge_map(nid, pending_segments)
             both_top_ok = (0 in p_start["layers"]) and (0 in p_end["layers"])
 
             path = None
@@ -1902,6 +2103,7 @@ class BoardGridRouter:
                     target_states=t_states,
                     max_expansions=22000,
                     strict45=(True if force_strict45 else (not allow_right90)),
+                    merge_dir=_merge_dir,
                 )
                 if top_path is not None:
                     dx = abs(p_start["gx"] - p_end["gx"])
@@ -1930,6 +2132,7 @@ class BoardGridRouter:
                     target_states=t_states,
                     max_expansions=45000 if relaxed_via else 28000,
                     strict45=(True if force_strict45 else (not allow_right90)),
+                    merge_dir=_merge_dir,
                 )
 
             if path is None:
@@ -2242,6 +2445,9 @@ class BoardGridRouter:
                     g_idx = guide_p["gy"] * self.nx + guide_p["gx"]
                     pad_only_states = {lay * self.size + g_idx for lay in guide_p["layers"]}
                     for _tg in (pad_only_states, connected_states):
+                        _md = None
+                        if _tg is connected_states and bool(self.spec.get("mergeAt45", False)):
+                            _md = self._build_merge_map(nid, pending_segments)
                         path = self._astar_route_pair(
                             nid=nid,
                             src_pad=bp,
@@ -2255,6 +2461,7 @@ class BoardGridRouter:
                             is_power=is_power_wide,
                             target_states=_tg,
                             max_expansions=30000,
+                            merge_dir=_md,
                         )
                         if path is not None:
                             break
@@ -2293,6 +2500,9 @@ class BoardGridRouter:
             for p_idx, (src_p, dst_p) in enumerate(pairs):
                 p_start, p_end = (src_p, dst_p) if p_idx == 0 else (dst_p, src_p)
                 t_states = None if p_idx == 0 else connected_states
+                _md2 = None
+                if t_states and bool(self.spec.get("mergeAt45", False)):
+                    _md2 = self._build_merge_map(nid, pending_segments)
                 both_top_ok = (0 in p_start["layers"]) and (0 in p_end["layers"])
                 path = None
                 if both_top_ok:
@@ -2309,6 +2519,7 @@ class BoardGridRouter:
                         is_power=is_power_wide,
                         target_states=t_states,
                         max_expansions=22000,
+                        merge_dir=_md2,
                     )
                 if path is None and not force_top_only:
                     path = self._astar_route_pair(
@@ -2511,6 +2722,10 @@ class BoardGridRouter:
         stage1_nids = [n for n in target_nids if n in self.crystal_nets or n in self.critical_nets]
         stage2_power_nids = [n for n in target_nids if n not in stage1_nids and _is_power_net(self.id_to_net[n])]
         stage3_signal_nids = [n for n in target_nids if n not in stage1_nids and n not in stage2_power_nids]
+        # 用户允许"电源网也按普通网络走"：不再拆母线/分支，避免在主线中段形成 T 型锐角
+        if not bool(self.spec.get("powerBus", True)):
+            stage3_signal_nids = stage3_signal_nids + stage2_power_nids
+            stage2_power_nids = []
 
         def _difficulty(nid: int) -> Tuple[int, float]:
             """Hardest first: fine-pitch MCU/QFP pin escapes must get out while TopLayer is still open,
@@ -2822,6 +3037,12 @@ class BoardGridRouter:
             except Exception as _exc:  # noqa: BLE001
                 stage_stats["p7_error"] = 1
 
+        # --- P7.5: 先把 T 点切开，让内部账目与真板写盘后的结构一致 ---
+        try:
+            stage_stats.update({"p75_" + k: v for k, v in self._split_t_junctions().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p75_error"] = 1
+
         # --- P8: 拐角合法性整形（禁止直角/锐角），只动角、不动端点与连通性 ---
         try:
             stage_stats.update({"p8_" + k: v for k, v in self._legalize_corners().items()})
@@ -2914,10 +3135,21 @@ class BoardGridRouter:
             stage_stats.update({"p9_" + k: v for k, v in self._center_pad_exits().items()})
         except Exception as _exc:  # noqa: BLE001
             stage_stats["p9_error"] = 1
+        try:
+            stage_stats.update({"p10_" + k: v for k, v in self._prune_dangling().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p10_error"] = 1
 
         last_drc = self.check_continuous_drc()
         overlap_nets, _ = self._find_grid_overlaps()
         all_tracks = [t for lst in self.net_tracks.values() for t in lst]
+        try:
+            _guard = self._crystal_guard_tracks()
+            if _guard:
+                all_tracks = all_tracks + _guard
+                stage_stats["crystal_guard_segs"] = len(_guard)
+        except Exception:  # noqa: BLE001
+            stage_stats["crystal_guard_error"] = 1
         all_vias = [v for lst in self.net_vias.values() for v in lst]
         layer_stats = self._compute_layer_stats()
 

@@ -449,6 +449,72 @@ return toDel.length;
               apply_pcb_routing(client, sid, pcb_uuid, r2_tracks, r2_vias, clear_existing=False)
               client.invoke_js(sid, "await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); return true;")
 
+        # 6c. 地脚兜底：铺铜到不了的 GND SMD 焊盘，在焊盘内部打"盘中地孔"接到底层铺铜。
+        #     逐候选偏移做真机 DRC 判定，只保留零新增违规的位置（可复现、不靠手调）。
+        if pour_gnd and bool(route_spec.get("gndPadViaInPad", True)):
+            try:
+                gnd_pad_rects = [
+                    (float(p["x"]), float(p["y"]), float(p["width"]), float(p["height"]))
+                    for p in router.all_pads
+                    if str(p["net"]).upper() == gnd_net.upper() and p["layers"] == (0,)
+                ]
+                vid = client.invoke_js(
+                    sid,
+                    """
+const list=(await eda.dmt_Pcb.getAllPcbsInfo())||[];
+const _tid=await eda.dmt_EditorControl.openDocument(list[0].uuid);
+await eda.dmt_EditorControl.waitForDocumentReady(_tid, 60000);
+const {rects}=__CLI__.args;
+const MM=39.37007874015748;
+async function drc(){ return await eda.pcb_Drc.checkDetailed(); }
+async function violCount(){ const d=await drc(); return (d.violations||[]).length; }
+let base=await drc();
+const targets=[];
+for (const v of (base.violations||[])){
+  if (v.errorType!=='No Connection' || v.obj1Type!=='SMD Pad') continue;
+  const x=(v.position?.x||0)/MM, y=(v.position?.y||0)/MM;
+  for (const r of rects){ if (Math.abs(r[0]-x)<=0.8 && Math.abs(r[1]-y)<=0.8){ targets.push(r); break; } }
+}
+const fixed=[];
+let bestN=Number.MAX_SAFE_INTEGER;
+{ const d0=await drc(); bestN=(d0.violations||[]).length; }
+for (const r of targets){
+  const [px,py,pw,ph]=r;
+  const cw=Math.max(0.0, pw/2-0.3), ch=Math.max(0.0, ph/2-0.3);
+  const offs=[[0,0]];
+  for (const fx of [-1,-0.5,0,0.5,1]) for (const fy of [-1,-0.5,0,0.5,1]) {{
+    const o=[fx*cw, fy*ch];
+    if (o[0]!==0 || o[1]!==0) offs.push(o);
+  }}
+  let done=false;
+  for (const o of offs){
+    const vx=px+o[0], vy=py+o[1];
+    let created=null;
+    try{
+      created=await eda.pcb_PrimitiveVia.create('GND', vx*MM, vy*MM, 0.3*MM, 0.6*MM, 1, null, null, false);
+    }catch(e){ continue; }
+    await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+    const n=await violCount();
+    if (n<bestN){ fixed.push([vx,vy]); bestN=n; done=true; break; }
+    try{ await eda.pcb_PrimitiveVia.delete(created.getState_PrimitiveId?created.getState_PrimitiveId():created.id); }catch(e){}
+    await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+  }
+  if (!done) fixed.push([px,py,0]);
+}
+const d=await drc();
+return {targets:targets.length, fixed:fixed, remaining:(d.violations||[]).length};
+""",
+                    timeout_ms=600000,
+                    args={"rects": gnd_pad_rects},
+                )
+                report["stages"]["step6cGndPadViaInPad"] = {
+                    "targets": (vid or {}).get("targets", 0),
+                    "fixed": (vid or {}).get("fixed", []),
+                    "remainingDrc": (vid or {}).get("remaining", None),
+                }
+            except Exception as _exc:  # noqa: BLE001
+                report["stages"]["step6cGndPadViaInPad"] = {"error": str(_exc)[:200]}
+
         # 7. Final Native Save + Full Official PCB DRC + High-Res 2D PNG Screenshot
         png_path = out_dir / f"{project_path.stem}_pcb_routed.png"
         save_res = save_pcb_and_audit(client, sid, pcb_uuid, png_path)
