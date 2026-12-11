@@ -536,6 +536,7 @@ class BoardGridRouter:
         max_expansions: int = 24000,
         strict45: Optional[bool] = None,
         merge_dir: Optional[Dict[int, Tuple[float, float]]] = None,
+        prefer_cells: Optional[Set[int]] = None,
     ) -> Optional[List[Tuple[int, int, int]]]:
         """Ultra-fast flat-array 8-direction 2-layer A* (zero dict/set overhead in hot loop)."""
         # 走线角度铁律（用户硬约束）：只允许 直行 / 45°(内角135°钝角)。
@@ -737,6 +738,10 @@ class BoardGridRouter:
                     cong = (c_cnt * c_pen if c_cnt else 0.0) + (h_cnt * h_pen if h_cnt else 0.0)
 
                 step = dcost + b_bias + cong + hist_arr[n_idx]
+                if prefer_cells is not None:
+                    # 差分/成对布线：紧贴伙伴线给折扣（0/+1 格），偏远加价
+                    if n_idx in prefer_cells:
+                        step -= 2.6
                 if prev_d != -1 and prev_d != d_i:
                     diff = abs(prev_d - d_i)
                     if diff > 4:
@@ -1292,6 +1297,60 @@ class BoardGridRouter:
             segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
                          "x2": q[0], "y2": q[1], "widthMil": w})
             st["centered"] += 1
+        return st
+
+    def _route_diff_pairs(self) -> Dict[str, int]:
+        """成对（差分）布线：把指定网络对重布，让第二根贴着第一根走。
+
+        用户规则：晶振两条线（$N53 / $N54）要成对等距走线。
+        做法：第一根不动；第二根重布时 A* 对"第一根邻近格点"给折扣，自然贴过去。
+        若重布失败或引入 DRC，就再按普通方式重布一次退回（保证不退步）。
+        """
+        pairs = self.spec.get("diffPairs")
+        if not pairs and bool(self.spec.get("xtalPair", True)):
+            # 默认把晶振两条网当差分对处理（用户规则）
+            pairs = [["$1N53", "$1N54"]]
+        pairs = pairs or []
+        st = {"pairs": 0, "ok": 0, "reverted": 0}
+        for item in pairs:
+            try:
+                a_name, b_name = str(item[0]), str(item[1])
+            except (TypeError, IndexError):
+                continue
+            st["pairs"] += 1
+            a_nid = self.net_to_id.get(a_name, -1)
+            b_nid = self.net_to_id.get(b_name, -1)
+            if a_nid < 0 or b_nid < 0:
+                continue
+            if not self.net_tracks.get(a_nid) or not self.net_tracks.get(b_nid):
+                continue
+            prefer: Set[int] = set()
+            for t in self.net_tracks[a_nid]:
+                dx, dy = t["x2"] - t["x1"], t["y2"] - t["y1"]
+                L = math.hypot(dx, dy)
+                if L < 1e-6:
+                    continue
+                n = max(1, int(L / 0.2))
+                for k in range(n + 1):
+                    gx, gy = self.mm_to_grid(t["x1"] + dx * k / n, t["y1"] + dy * k / n)
+                    for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                        xx, yy = gx + ox, gy + oy
+                        if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                            prefer.add(yy * self.nx + xx)
+            self._rip_up_net(b_nid)
+            ok, _ = self._route_single_net(
+                b_nid, allow_negotiation=False, present_factor=1.0,
+                prefer_cells=prefer,
+            )
+            if ok and not self.check_continuous_drc():
+                st["ok"] += 1
+                continue
+            # 退回：按普通方式重布（不跟随），恢复可用状态
+            self._rip_up_net(b_nid)
+            ok2, _ = self._route_single_net(b_nid, allow_negotiation=False, present_factor=1.0)
+            st["reverted"] += 1
+            if not ok2:
+                st["failed"] = st.get("failed", 0) + 1
         return st
 
     def _corner_violations(self) -> Dict[int, int]:
@@ -2038,6 +2097,7 @@ class BoardGridRouter:
         direct_only: bool = False,
         allow_right90: bool = False,
         force_strict45: bool = False,
+        prefer_cells: Optional[Set[int]] = None,
     ) -> Tuple[bool, Set[int]]:
         """
         Route all pairs of `nid` BEFORE stamping into global occupancy arrays so multi-pad nets
@@ -2103,6 +2163,7 @@ class BoardGridRouter:
                     target_states=t_states,
                     max_expansions=22000,
                     strict45=(True if force_strict45 else (not allow_right90)),
+                    prefer_cells=prefer_cells,
                     merge_dir=_merge_dir,
                 )
                 if top_path is not None:
@@ -2132,6 +2193,7 @@ class BoardGridRouter:
                     target_states=t_states,
                     max_expansions=45000 if relaxed_via else 28000,
                     strict45=(True if force_strict45 else (not allow_right90)),
+                    prefer_cells=prefer_cells,
                     merge_dir=_merge_dir,
                 )
 
@@ -3139,6 +3201,10 @@ class BoardGridRouter:
             stage_stats.update({"p10_" + k: v for k, v in self._prune_dangling().items()})
         except Exception as _exc:  # noqa: BLE001
             stage_stats["p10_error"] = 1
+        try:
+            stage_stats.update({"p11_" + k: v for k, v in self._route_diff_pairs().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p11_error"] = str(_exc)[:60]
 
         last_drc = self.check_continuous_drc()
         overlap_nets, _ = self._find_grid_overlaps()
