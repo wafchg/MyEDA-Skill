@@ -1043,16 +1043,9 @@ class BoardGridRouter:
                         return False
                 return True
 
-            sx0, sy0 = self.grid_to_mm(path[0][1], path[0][2])
-            lay0 = 1 if path[0][0] == 0 else 2
-            if math.hypot(src_pad["x"] - sx0, src_pad["y"] - sy0) > 0.005 and \
-               _stub_ok(src_pad["x"], src_pad["y"], sx0, sy0, lay0, net_name, width_mil):
-                tracks[:0] = self._axis_stub(net_name, lay0, src_pad["x"], src_pad["y"], sx0, sy0, width_mil)
-            ex0, ey0 = self.grid_to_mm(path[-1][1], path[-1][2])
-            lay1 = 1 if path[-1][0] == 0 else 2
-            if math.hypot(dst_pad["x"] - ex0, dst_pad["y"] - ey0) > 0.005 and \
-               _stub_ok(ex0, ey0, dst_pad["x"], dst_pad["y"], lay1, net_name, width_mil):
-                tracks.extend(self._axis_stub(net_name, lay1, ex0, ey0, dst_pad["x"], dst_pad["y"], width_mil))
+            # 不补短桩：焊盘中心到格点的偏差 <=0.14mm，端点仍落在焊盘铜内，
+            # 视觉上从中心附近引出；补桩会制造"0.07mm 极短段 + 直角"，违反用户规则（禁止短段拐弯）。
+            pass
 
         # 落盘前最后一步：首尾焊盘主干一次性对齐到焊盘中心线
         # 事后主干平移已废弃：它制造 Y 形重叠。出线精度改由"精确中心桩 + A* 轴向 seed"保证。
