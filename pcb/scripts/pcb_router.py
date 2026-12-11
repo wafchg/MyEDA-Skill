@@ -276,6 +276,9 @@ class BoardGridRouter:
         # Static O(1) pad & board-edge blocker arrays:
         #   -1 = free, -2 = blocked for all nets, >=0 = allowed only for that nid
         self.static_pad_block: List[List[int]] = [[-1] * self.size, [-1] * self.size]
+        # 晶振区禁布（除 XTAL 两网外，其他网络一律绕开）：为包地环和禁铺铜留出空间
+        self.crystal_block: List[int] = [0] * self.size
+        self.crystal_nids: Set[int] = set()
         self.static_pad_block_pwr: List[List[int]] = [[-1] * self.size, [-1] * self.size]
         self.via_pad_block: List[int] = [-1] * self.size
         self.edge_keepout: bytearray = bytearray(self.size)
@@ -572,6 +575,8 @@ class BoardGridRouter:
         vpb = self.via_pad_block
         vnc = self.via_near_count
         edge_ko = self.edge_keepout
+        cb_arr = self.crystal_block if any(self.crystal_block) else None
+        crystal_nids = self.crystal_nids
 
         c_pen = 14.0 * present_factor
         h_pen = 5.5 * present_factor
@@ -682,6 +687,8 @@ class BoardGridRouter:
                 if nx_i < 0 or nx_i >= nx or ny_i < 0 or ny_i >= ny:
                     continue
                 n_idx = ny_i * nx + nx_i
+                if cb_arr is not None and cb_arr[n_idx] and nid not in crystal_nids:
+                    continue
                 nst = lay_off + n_idx
 
                 # 硬约束：出/进焊盘那一步必须沿轴向（±x/±y），也就是从焊盘中线垂直接出，
@@ -1407,13 +1414,43 @@ class BoardGridRouter:
                 segs[:] = keep + new_segs
         return {"split": n_split}
 
+    def _build_crystal_block(self) -> int:
+        """把晶振区标成禁布：除晶振两条网外，其他网络一律绕开。
+
+        这样做的目的：给"包地环"和"该区域禁铺铜"腾出物理空间，
+        否则环一画上去就撞现有走线（实测 18 条间距错误）。
+        """
+        if not bool(self.spec.get("crystalKeepout", False)):
+            return 0
+        ypads = [p for p in self.all_pads if str(p.get("designator", "")).upper().startswith(("Y", "X"))]
+        if not ypads:
+            return 0
+        m = float(self.spec.get("crystalGuardMarginMm", 1.2))
+        xs = [p["x"] for p in ypads]
+        ys = [p["y"] for p in ypads]
+        x0, x1 = min(xs) - m, max(xs) + m
+        y0, y1 = min(ys) - m, max(ys) + m
+        self.crystal_nids = {p["netId"] for p in ypads if p.get("netId") is not None}
+        cnt = 0
+        for gy in range(self.ny):
+            yy = self.origin_y + gy * self.grid_mm
+            if yy < y0 or yy > y1:
+                continue
+            row = gy * self.nx
+            for gx in range(self.nx):
+                xx = self.origin_x + gx * self.grid_mm
+                if x0 <= xx <= x1:
+                    self.crystal_block[row + gx] = 1
+                    cnt += 1
+        return cnt
+
     def _crystal_guard_tracks(self) -> List[Dict[str, Any]]:
         """晶振包地：在晶振外围画一圈 45° 倒角的接地环，并留两个过孔接地点。
 
         晶振是敏感模拟电路，用户规则：差分走线 + 外围包地 + 区域禁铺铜。
         这里先落"包地环"；环用 8mil，四角倒 45°，保证不引入直角/锐角。
         """
-        if not bool(self.spec.get("crystalGuard", True)):
+        if not bool(self.spec.get("crystalGuard", False)):
             return []
         target = None
         for c in self.__dict__.get("_truth_components", []) or []:
@@ -2068,6 +2105,15 @@ class BoardGridRouter:
             # 目标只落在"自己的焊盘"上（padJoinOnly）：多焊盘网络的汇合点就在焊盘铜内，
             # 不会在走线中段形成 T/Y 型锐角（用户规则：只允许焊盘中线引出处出现直角）
             t_states = None if (p_idx == 0 or bool(self.spec.get("padJoinOnly", False))) else connected_states
+            # 关键修正（用户指出）：同网络所有焊盘都算"可落点"，不再死盯着本对的 dst。
+            # 走线路过同网通孔/焊盘时就近结束，避免"擦着焊盘绕远路"。
+            if t_states is not None and bool(self.spec.get("anyPadTarget", True)):
+                for _p in pads:
+                    if len(_p["layers"]) < 2:   # 只放开通孔焊盘（用户例子里的 H2 就是通孔）
+                        continue
+                    _pi = _p["gy"] * self.nx + _p["gx"]
+                    for _lay in _p["layers"]:
+                        t_states.add(_lay * self.size + _pi)
             _merge_dir = None
             if t_states and bool(self.spec.get("mergeAt45", False)) and not allow_right90:
                 _merge_dir = self._build_merge_map(nid, pending_segments)
@@ -2136,6 +2182,18 @@ class BoardGridRouter:
                 )
 
             if path is None:
+                # 兜底：若"就近落在任意同网焊盘"导致本对达不到目标，退回严格按 dst 落点重来
+                if bool(self.spec.get("anyPadTarget", True)):
+                    self.spec["anyPadTarget"] = False
+                    try:
+                        return self._route_single_net(
+                            nid, allow_negotiation, present_factor, is_locked=is_locked,
+                            force_top_only=force_top_only, relaxed_via=relaxed_via,
+                            direct_only=direct_only, allow_right90=allow_right90,
+                            force_strict45=force_strict45,
+                        )
+                    finally:
+                        self.spec["anyPadTarget"] = True
                 return False, set()
 
             pending_segments.append((path, p_start, p_end))
@@ -2162,6 +2220,39 @@ class BoardGridRouter:
             d_idx = dst_p["gy"] * self.nx + dst_p["gx"]
             for lay in dst_p["layers"]:
                 connected_states.add(lay * self.size + d_idx)
+
+        # 收尾保险：若"就近落在通孔焊盘"让某个焊盘没接上，这里单独把它补连到已有铜箔上
+        if bool(self.spec.get("ensureAllPads", True)) and pending_segments:
+            reach: Set[int] = set()
+            for _path, _sp, _dp in pending_segments:
+                for _l, _gx, _gy in _path:
+                    reach.add(_l * self.size + _gy * self.nx + _gx)
+                for _pp in (_sp, _dp):
+                    _pi = _pp["gy"] * self.nx + _pp["gx"]
+                    for _lay in _pp["layers"]:
+                        reach.add(_lay * self.size + _pi)
+            for _p in pads:
+                _pi = _p["gy"] * self.nx + _p["gx"]
+                if any((_lay * self.size + _pi) in reach for _lay in _p["layers"]):
+                    continue
+                _extra = None
+                for _att in range(3):
+                    _extra = self._astar_route_pair(
+                        nid=nid, src_pad=_p, dst_pad=_p, own_pad_states=own_states,
+                        allow_vias=True,
+                        via_cost=(28.0 if _att else via_cost),
+                        bottom_step_bias=(0.55 if _att else bottom_step_bias),
+                        allow_negotiation=(_att == 2), present_factor=present_factor + _att,
+                        is_power=is_power, target_states=reach,
+                        max_expansions=40000 + 20000 * _att,
+                        strict45=(_att == 0),
+                    )
+                    if _extra:
+                        break
+                if _extra:
+                    pending_segments.append((_extra, _p, _p))
+                    for _l, _gx, _gy in _extra:
+                        reach.add(_l * self.size + _gy * self.nx + _gx)
 
         touched_foreign.discard(nid)
         # All pairs succeeded -> commit stamps ONCE so branches never self-blocked!
@@ -2991,6 +3082,11 @@ class BoardGridRouter:
             failed_nids = list(dict.fromkeys(next_failed))
 
         # --- Loop 2: Post-Convergence Continuous-Geometry DRC Polish (until 0 DRC!) ---
+        try:
+            stage_stats["crystal_block_cells"] = self._build_crystal_block()
+        except Exception:  # noqa: BLE001
+            stage_stats["crystal_block_error"] = 1
+
         last_drc = self.check_continuous_drc()
         for polish_it in range(1, 9):
             if not last_drc:
