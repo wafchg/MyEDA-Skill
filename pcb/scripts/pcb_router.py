@@ -1805,13 +1805,13 @@ class BoardGridRouter:
             if str(p.get("designator", "")).upper().startswith(("Y", "X"))
             or (p["netId"] in self.crystal_nets and str(p.get("designator", "")).upper().startswith("C"))
         ]
-        # Walk dense perimeter around the crystal keepout island (1.3mm step) with radial offsets
+        # Walk dense perimeter around the crystal keepout island (1.0mm pitch) with radial offsets
         if self.crystal_keepout_rects:
             kr0 = self.crystal_keepout_rects[-1]
             x0, x1 = float(kr0["x0"]) - 0.45, float(kr0["x1"]) + 0.45
             y0, y1 = float(kr0["y0"]) - 0.45, float(kr0["y1"]) + 0.45
-            step = 1.3
-            offs = (0.0, -0.35, 0.35, -0.7, 0.7)
+            step = 1.0
+            offs = (0.0, -0.3, 0.3, -0.6, 0.6)
             x = x0
             while x <= x1 + 0.01:
                 for dy in offs:
@@ -1828,9 +1828,9 @@ class BoardGridRouter:
                 y += step
         out: List[Dict[str, Any]] = []
         for vx, vy in cand_pts:
-            if any(math.hypot(vx - v["x"], vy - v["y"]) < 1.25 for v in out):
+            if any(math.hypot(vx - v["x"], vy - v["y"]) < 0.96 for v in out):
                 continue
-            if self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid, extra_margin_mm=0.06):
+            if self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid, extra_margin_mm=0.05):
                 out.append({
                     "net": gnd_name,
                     "x": round(vx, 4),
@@ -1839,7 +1839,7 @@ class BoardGridRouter:
                     "diameterMm": self.via_dia_mm,
                     "viaType": 0,
                 })
-                if len(out) >= 6:
+                if len(out) >= 60:
                     break
         return out
 
@@ -1875,6 +1875,52 @@ class BoardGridRouter:
                 x2, y2 = self.grid_to_mm(gx2, gy2)
                 _add(x1, y1, x2, y2)
         return m
+
+    def _prune_parallel_duplicates(self) -> Dict[str, int]:
+        """删除同网同层紧贴并行（0.005 < dist < 0.32mm）的冗余重复线段（前提：删后全网仍保持 100% 连通）。"""
+        removed = 0
+        for nid in list(self.net_tracks.keys()):
+            if not self._verify_net_connected(nid):
+                continue
+            changed = True
+            while changed:
+                changed = False
+                tl = self.net_tracks.get(nid) or []
+                for i in range(len(tl)):
+                    t1 = tl[i]
+                    dx1, dy1 = t1["x2"] - t1["x1"], t1["y2"] - t1["y1"]
+                    L1 = math.hypot(dx1, dy1)
+                    if L1 < 0.35:
+                        continue
+                    for j in range(i + 1, len(tl)):
+                        t2 = tl[j]
+                        if int(t1["layer"]) != int(t2["layer"]):
+                            continue
+                        dx2, dy2 = t2["x2"] - t2["x1"], t2["y2"] - t2["y1"]
+                        L2 = math.hypot(dx2, dy2)
+                        if L2 < 0.35:
+                            continue
+                        if abs(dx1 * dy2 - dy1 * dx2) / (L1 * L2) > 0.05:
+                            continue
+                        d = _seg_seg_dist(t1["x1"], t1["y1"], t1["x2"], t1["y2"],
+                                          t2["x1"], t2["y1"], t2["x2"], t2["y2"])
+                        if not (0.005 < d < 0.32):
+                            continue
+                        # Try dropping the shorter segment first, then the longer
+                        for drop_idx in ((j, i) if L2 <= L1 else (i, j)):
+                            saved = tl.pop(drop_idx)
+                            if self._verify_net_connected(nid):
+                                removed += 1
+                                changed = True
+                                break
+                            tl.insert(drop_idx, saved)
+                        if changed:
+                            break
+                    if changed:
+                        break
+        if removed:
+            self._prune_dangling()
+        return {"par_removed": removed}
 
     def _prune_dangling(self) -> Dict[str, int]:
         """清除"一端悬空"的纯线段（用户指出的：连接点之间什么都没挂）。
@@ -3797,6 +3843,10 @@ class BoardGridRouter:
             stage_stats.update({"p10_" + k: v for k, v in self._prune_dangling().items()})
         except Exception as _exc:  # noqa: BLE001
             stage_stats["p10_error"] = str(_exc)[:60]
+        try:
+            stage_stats.update({"p10p_" + k: v for k, v in self._prune_parallel_duplicates().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p10p_error"] = str(_exc)[:60]
         try:
             stage_stats.update({"p11_" + k: v for k, v in self._route_diff_pairs().items()})
         except Exception as _exc:  # noqa: BLE001
