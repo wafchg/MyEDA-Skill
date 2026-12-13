@@ -518,30 +518,41 @@ class BoardGridRouter:
             or (p["netId"] in self.crystal_nets and str(p.get("designator", "")).upper().startswith("C"))
         ]
         if xtal_island_pads:
-            ix0 = min(p["rx0"] for p in xtal_island_pads) - 0.55
-            ix1 = max(p["rx1"] for p in xtal_island_pads) + 0.55
-            iy0 = min(p["ry0"] for p in xtal_island_pads) - 0.55
-            iy1 = max(p["ry1"] for p in xtal_island_pads) + 0.55
-            self.crystal_keepout_rects.append({
-                "designator": "XTAL_ISLAND",
-                "layer": 1,
-                "ruleType": [7],
-                "x0": round(ix0, 3),
-                "y0": round(iy0, 3),
-                "x1": round(ix1, 3),
-                "y1": round(iy1, 3),
-            })
-            # Also block TopLayer non-crystal routing inside the crystal+cap island (except small left entry for XTAL diff pair)
-            gx0, gy0 = self.mm_to_grid(ix0 + 0.4, iy0 + 0.2)
+            ix0 = min(p["rx0"] for p in xtal_island_pads) - 1.4
+            ix1 = max(p["rx1"] for p in xtal_island_pads) + 0.85
+            iy0 = min(p["ry0"] for p in xtal_island_pads) - 0.85
+            iy1 = max(p["ry1"] for p in xtal_island_pads) + 0.85
+            # Extend keepout left edge to cover the crystal diff-pair entry corridor from MCU pins
+            mcu_xtal_pads = [
+                p for p in self.all_pads
+                if p["netId"] in self.crystal_nets and p.get("isFinePitch")
+            ]
+            if mcu_xtal_pads:
+                mcu_right = max(p["rx1"] for p in mcu_xtal_pads)
+                if mcu_right < ix0:
+                    ix0 = max(ix0 - 0.6, mcu_right + 1.65)
+            for _klay in (1,):
+                self.crystal_keepout_rects.append({
+                    "designator": "XTAL_ISLAND",
+                    "layer": _klay,
+                    "ruleType": [7],
+                    "x0": round(ix0, 3),
+                    "y0": round(iy0, 3),
+                    "x1": round(ix1, 3),
+                    "y1": round(iy1, 3),
+                })
+            # Block BOTH TopLayer and BottomLayer non-crystal routing + vias inside the crystal island
+            gx0, gy0 = self.mm_to_grid(ix0 + 0.2, iy0 + 0.2)
             gx1, gy1 = self.mm_to_grid(ix1 - 0.2, iy1 - 0.2)
             for gy in range(max(0, gy0), min(self.ny, gy1 + 1)):
                 row = gy * self.nx
                 for gx in range(max(0, gx0), min(self.nx, gx1 + 1)):
                     idx = row + gx
-                    if self.static_pad_block[0][idx] == -1:
-                        self.static_pad_block[0][idx] = -3
-                    if self.static_pad_block_pwr[0][idx] == -1:
-                        self.static_pad_block_pwr[0][idx] = -3
+                    for _bl in (0, 1):
+                        if self.static_pad_block[_bl][idx] == -1:
+                            self.static_pad_block[_bl][idx] = -3
+                        if self.static_pad_block_pwr[_bl][idx] == -1:
+                            self.static_pad_block_pwr[_bl][idx] = -3
                     if self.via_pad_block[idx] == -1:
                         self.via_pad_block[idx] = -3
 
@@ -1658,23 +1669,25 @@ class BoardGridRouter:
             if str(p.get("designator", "")).upper().startswith(("Y", "X"))
             or (p["netId"] in self.crystal_nets and str(p.get("designator", "")).upper().startswith("C"))
         ]
-        if xpads:
-            x0 = min(p["rx0"] for p in xpads) - 0.95
-            x1 = max(p["rx1"] for p in xpads) + 0.95
-            y0 = min(p["ry0"] for p in xpads) - 0.95
-            y1 = max(p["ry1"] for p in xpads) + 0.95
-            xm, ym = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-            for dx in (0.0, -0.4, 0.4):
-                for dy in (0.0, -0.4, 0.4):
-                    cand_pts.extend([
-                        (x0 + dx, y0 + dy), (x1 + dx, y0 + dy),
-                        (x0 + dx, y1 + dy), (x1 + dx, y1 + dy),
-                        (xm + dx, y0 + dy), (xm + dx, y1 + dy),
-                        (x0 + dx, ym + dy), (x1 + dx, ym + dy),
-                    ])
+        # Walk dense perimeter around the crystal keepout island (1.4mm step)
+        if self.crystal_keepout_rects:
+            kr0 = self.crystal_keepout_rects[-1]
+            x0, x1 = float(kr0["x0"]) - 0.45, float(kr0["x1"]) + 0.45
+            y0, y1 = float(kr0["y0"]) - 0.45, float(kr0["y1"]) + 0.45
+            step = 1.4
+            x = x0
+            while x <= x1 + 0.01:
+                cand_pts.append((x, y0))
+                cand_pts.append((x, y1))
+                x += step
+            y = y0 + step
+            while y < y1 - 0.01:
+                cand_pts.append((x0, y))
+                cand_pts.append((x1, y))
+                y += step
         out: List[Dict[str, Any]] = []
         for vx, vy in cand_pts:
-            if any(math.hypot(vx - v["x"], vy - v["y"]) < 2.2 for v in out):
+            if any(math.hypot(vx - v["x"], vy - v["y"]) < 1.25 for v in out):
                 continue
             if self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid, extra_margin_mm=0.06):
                 out.append({
