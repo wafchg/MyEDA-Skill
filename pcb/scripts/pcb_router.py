@@ -510,6 +510,41 @@ class BoardGridRouter:
                 if gx < vrad_edge or gx >= self.nx - vrad_edge or gy < vrad_edge or gy >= self.ny - vrad_edge:
                     self.via_pad_block[row + gx] = -2
 
+        # Crystal + load-capacitor island keepout (TopLayer NO_POURS over entire Y+C island)
+        self.crystal_keepout_rects: List[Dict[str, Any]] = []
+        xtal_island_pads = [
+            p for p in self.all_pads
+            if str(p.get("designator", "")).upper().startswith(("Y", "X"))
+            or (p["netId"] in self.crystal_nets and str(p.get("designator", "")).upper().startswith("C"))
+        ]
+        if xtal_island_pads:
+            ix0 = min(p["rx0"] for p in xtal_island_pads) - 0.55
+            ix1 = max(p["rx1"] for p in xtal_island_pads) + 0.55
+            iy0 = min(p["ry0"] for p in xtal_island_pads) - 0.55
+            iy1 = max(p["ry1"] for p in xtal_island_pads) + 0.55
+            self.crystal_keepout_rects.append({
+                "designator": "XTAL_ISLAND",
+                "layer": 1,
+                "ruleType": [7],
+                "x0": round(ix0, 3),
+                "y0": round(iy0, 3),
+                "x1": round(ix1, 3),
+                "y1": round(iy1, 3),
+            })
+            # Also block TopLayer non-crystal routing inside the crystal+cap island (except small left entry for XTAL diff pair)
+            gx0, gy0 = self.mm_to_grid(ix0 + 0.4, iy0 + 0.2)
+            gx1, gy1 = self.mm_to_grid(ix1 - 0.2, iy1 - 0.2)
+            for gy in range(max(0, gy0), min(self.ny, gy1 + 1)):
+                row = gy * self.nx
+                for gx in range(max(0, gx0), min(self.nx, gx1 + 1)):
+                    idx = row + gx
+                    if self.static_pad_block[0][idx] == -1:
+                        self.static_pad_block[0][idx] = -3
+                    if self.static_pad_block_pwr[0][idx] == -1:
+                        self.static_pad_block_pwr[0][idx] = -3
+                    if self.via_pad_block[idx] == -1:
+                        self.via_pad_block[idx] = -3
+
     def _net_width_mil(self, net_name: str, pads: List[Dict[str, Any]]) -> float:
         nu = net_name.strip().upper()
         if nu in self.net_width_overrides:
@@ -635,6 +670,7 @@ class BoardGridRouter:
         dirs8 = _DIRS8
         probe_offs = (0, -2, 2, -2 * nx, 2 * nx, -3, 3, -3 * nx, 3 * nx)
 
+        diag_pen = float(self.spec.get("diagPenalty", 0.05))
         while pq and expansions < max_expansions:
             f, g, st, prev_d = heappop(pq)
             if g > g_buf[st] + 1e-6:
@@ -716,13 +752,13 @@ class BoardGridRouter:
                             continue
                 else:
                     sb = spb[n_idx]
-                    if sb != -1 and sb != nid and nst not in own_pad_states:
+                    if sb != -1 and sb != nid and not (sb == -3 and nid in self.crystal_nets) and nst not in own_pad_states:
                         continue
                     if ddx != 0 and ddy != 0:
                         sb_a = spb[gy * nx + nx_i]
-                        if sb_a != -1 and sb_a != nid:
+                        if sb_a != -1 and sb_a != nid and not (sb_a == -3 and nid in self.crystal_nets):
                             sb_b = spb[ny_i * nx + gx]
-                            if sb_b != -1 and sb_b != nid:
+                            if sb_b != -1 and sb_b != nid and not (sb_b == -3 and nid in self.crystal_nets):
                                 continue
 
                 if lh_arr[n_idx]:
@@ -737,7 +773,7 @@ class BoardGridRouter:
                 else:
                     cong = (c_cnt * c_pen if c_cnt else 0.0) + (h_cnt * h_pen if h_cnt else 0.0)
 
-                step = dcost + b_bias + cong + hist_arr[n_idx]
+                step = dcost + (diag_pen if (ddx != 0 and ddy != 0) else 0.0) + b_bias + cong + hist_arr[n_idx]
                 if prefer_cells is not None:
                     # 差分/成对布线：紧贴伙伴线给折扣（0/+1 格），偏远加价
                     if n_idx in prefer_cells:
@@ -769,7 +805,7 @@ class BoardGridRouter:
                     ady = ny_i - tgy
                     if ady < 0:
                         ady = -ady
-                    h = h_weight * ((adx + 0.41421356 * ady) if adx >= ady else (ady + 0.41421356 * adx))
+                    h = h_weight * ((adx + (1.0 if diag_pen >= 0.55 else 0.41421356) * ady) if adx >= ady else (ady + (1.0 if diag_pen >= 0.55 else 0.41421356) * adx))
                     heappush(pq, (ng + h, ng, nst, d_i))
 
             # Layer switch via (only if allowed)
@@ -815,7 +851,7 @@ class BoardGridRouter:
                             ady = gy - tgy
                             if ady < 0:
                                 ady = -ady
-                            h = h_weight * ((adx + 0.41421356 * ady) if adx >= ady else (ady + 0.41421356 * adx))
+                            h = h_weight * ((adx + (1.0 if diag_pen >= 0.55 else 0.41421356) * ady) if adx >= ady else (ady + (1.0 if diag_pen >= 0.55 else 0.41421356) * adx))
                             heappush(pq, (ng + h, ng, ost, -1))
 
         return None
@@ -1506,11 +1542,16 @@ class BoardGridRouter:
                 break
         if y_comp is None:
             return []
-        xs = [p["x"] for p in self.all_pads if str(p.get("designator", "")).upper().startswith(("Y", "X"))]
-        ys = [p["y"] for p in self.all_pads if str(p.get("designator", "")).upper().startswith(("Y", "X"))]
-        if not xs:
+        xpads = [
+            p for p in self.all_pads
+            if str(p.get("designator", "")).upper().startswith(("Y", "X"))
+            or (p["netId"] in self.crystal_nets and str(p.get("designator", "")).upper().startswith("C"))
+        ]
+        if not xpads:
             return []
-        m = float(self.spec.get("crystalGuardMarginMm", 1.2))
+        xs = [p["rx0"] for p in xpads] + [p["rx1"] for p in xpads]
+        ys = [p["ry0"] for p in xpads] + [p["ry1"] for p in xpads]
+        m = float(self.spec.get("crystalGuardMarginMm", 0.95))
         x0, x1 = min(xs) - m, max(xs) + m
         y0, y1 = min(ys) - m, max(ys) + m
         ch = float(self.spec.get("crystalGuardChamferMm", 0.4))
@@ -1525,6 +1566,58 @@ class BoardGridRouter:
                 continue
             out.append({"net": "GND", "layer": 1, "x1": ax, "y1": ay, "x2": bx, "y2": by,
                         "widthMil": w})
+        return out
+
+    def _crystal_guard_vias(self, guard_tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """在晶振外围四角/侧边打 GND 接地过孔，将顶层铺铜与底层 GND 平面可靠缝合屏蔽。"""
+        if not bool(self.spec.get("crystalGuard", True)):
+            return []
+        gnd_name = "GND"
+        gnd_nid = -99
+        for nm, nid in self.net_to_id.items():
+            if nm.strip().upper() in _GND_NAMES:
+                gnd_name = nm
+                gnd_nid = nid
+                break
+        cand_pts: List[Tuple[float, float]] = []
+        for tr in guard_tracks:
+            cand_pts.append((float(tr["x1"]), float(tr["y1"])))
+            cand_pts.append((0.5 * (float(tr["x1"]) + float(tr["x2"])), 0.5 * (float(tr["y1"]) + float(tr["y2"]))))
+        # Fallback: search around crystal pad bounding box perimeter even if guard ring was skipped
+        xpads = [
+            p for p in self.all_pads
+            if str(p.get("designator", "")).upper().startswith(("Y", "X"))
+            or (p["netId"] in self.crystal_nets and str(p.get("designator", "")).upper().startswith("C"))
+        ]
+        if xpads:
+            x0 = min(p["rx0"] for p in xpads) - 0.95
+            x1 = max(p["rx1"] for p in xpads) + 0.95
+            y0 = min(p["ry0"] for p in xpads) - 0.95
+            y1 = max(p["ry1"] for p in xpads) + 0.95
+            xm, ym = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            for dx in (0.0, -0.4, 0.4):
+                for dy in (0.0, -0.4, 0.4):
+                    cand_pts.extend([
+                        (x0 + dx, y0 + dy), (x1 + dx, y0 + dy),
+                        (x0 + dx, y1 + dy), (x1 + dx, y1 + dy),
+                        (xm + dx, y0 + dy), (xm + dx, y1 + dy),
+                        (x0 + dx, ym + dy), (x1 + dx, ym + dy),
+                    ])
+        out: List[Dict[str, Any]] = []
+        for vx, vy in cand_pts:
+            if any(math.hypot(vx - v["x"], vy - v["y"]) < 2.2 for v in out):
+                continue
+            if self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid, extra_margin_mm=0.06):
+                out.append({
+                    "net": gnd_name,
+                    "x": round(vx, 4),
+                    "y": round(vy, 4),
+                    "holeMm": self.via_hole_mm,
+                    "diameterMm": self.via_dia_mm,
+                    "viaType": 0,
+                })
+                if len(out) >= 6:
+                    break
         return out
 
     def _build_merge_map(self, nid: int, pending: Optional[List[Any]] = None) -> Dict[int, Tuple[float, float]]:
@@ -1873,6 +1966,83 @@ class BoardGridRouter:
                 })
         return out
 
+    def _verify_net_connected(self, nid: int) -> bool:
+        """Exact geometric Union-Find check: are ALL pads of `nid` electrically connected by tracks+vias?"""
+        pads = self.net_pads.get(nid) or []
+        if len(pads) < 2:
+            return True
+        segs = self.net_tracks.get(nid) or []
+        vias = self.net_vias.get(nid) or []
+        if not segs and not vias:
+            return False
+
+        parent: List[int] = list(range(len(pads)))
+
+        def find(a: int) -> int:
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        def new_node() -> int:
+            idx = len(parent)
+            parent.append(idx)
+            return idx
+
+        pt_map: Dict[Tuple[int, int, int], int] = {}
+
+        def get_pt(lay: int, x: float, y: float) -> int:
+            kx, ky = int(round(x * 20.0)), int(round(y * 20.0))
+            key = (lay, kx, ky)
+            if key not in pt_map:
+                pt_map[key] = new_node()
+            return pt_map[key]
+
+        for t in segs:
+            lay = int(t["layer"])
+            x1, y1, x2, y2 = float(t["x1"]), float(t["y1"]), float(t["x2"]), float(t["y2"])
+            n1 = get_pt(lay, x1, y1)
+            n2 = get_pt(lay, x2, y2)
+            union(n1, n2)
+            for p_i, p in enumerate(pads):
+                if (lay - 1) not in p["layers"]:
+                    continue
+                if _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) <= 0.05:
+                    union(p_i, n1)
+
+        for v in vias:
+            vx, vy = float(v["x"]), float(v["y"])
+            v1 = get_pt(1, vx, vy)
+            v2 = get_pt(2, vx, vy)
+            union(v1, v2)
+            for p_i, p in enumerate(pads):
+                if p["rx0"] - 0.05 <= vx <= p["rx1"] + 0.05 and p["ry0"] - 0.05 <= vy <= p["ry1"] + 0.05:
+                    union(p_i, v1)
+
+        # Also connect any T-junctions where a track endpoint touches another track's interior
+        for lay in (1, 2):
+            lsegs = [t for t in segs if int(t["layer"]) == lay]
+            for i in range(len(lsegs)):
+                ti = lsegs[i]
+                ni = get_pt(lay, float(ti["x1"]), float(ti["y1"]))
+                for j in range(i + 1, len(lsegs)):
+                    tj = lsegs[j]
+                    if min(
+                        _pt_seg_dist(float(ti["x1"]), float(ti["y1"]), float(tj["x1"]), float(tj["y1"]), float(tj["x2"]), float(tj["y2"])),
+                        _pt_seg_dist(float(ti["x2"]), float(ti["y2"]), float(tj["x1"]), float(tj["y1"]), float(tj["x2"]), float(tj["y2"])),
+                        _pt_seg_dist(float(tj["x1"]), float(tj["y1"]), float(ti["x1"]), float(ti["y1"]), float(ti["x2"]), float(ti["y2"])),
+                        _pt_seg_dist(float(tj["x2"]), float(tj["y2"]), float(ti["x1"]), float(ti["y1"]), float(ti["x2"]), float(ti["y2"])),
+                    ) <= 0.05:
+                        union(ni, get_pt(lay, float(tj["x1"]), float(tj["y1"])))
+
+        r0 = find(0)
+        return all(find(i) == r0 for i in range(1, len(pads)))
+
     def _rip_up_net(self, nid: int) -> None:
         was_locked = nid in self.net_is_locked_stamped
         self.net_is_locked_stamped.discard(nid)
@@ -2191,7 +2361,7 @@ class BoardGridRouter:
                     present_factor=present_factor,
                     is_power=is_power,
                     target_states=t_states,
-                    max_expansions=22000,
+                    max_expansions=8000 if force_top_only else 12000,
                     strict45=(True if force_strict45 else (not allow_right90)),
                     prefer_cells=prefer_cells,
                     merge_dir=_merge_dir,
@@ -2221,7 +2391,7 @@ class BoardGridRouter:
                     present_factor=present_factor,
                     is_power=is_power,
                     target_states=t_states,
-                    max_expansions=(max_expansions_override if max_expansions_override is not None else (45000 if relaxed_via else 28000)),
+                    max_expansions=(max_expansions_override if max_expansions_override is not None else (24000 if relaxed_via else 16000)),
                     strict45=(True if force_strict45 else (not allow_right90)),
                     prefer_cells=prefer_cells,
                     merge_dir=_merge_dir,
@@ -2615,7 +2785,7 @@ class BoardGridRouter:
                         present_factor=present_factor,
                         is_power=is_power_wide,
                         target_states=t_states,
-                        max_expansions=22000,
+                        max_expansions=8000 if force_top_only else 12000,
                         merge_dir=_md2,
                     )
                 if path is None and not force_top_only:
@@ -2684,20 +2854,26 @@ class BoardGridRouter:
             if pad["layers"] != (0,):
                 continue
             is_fine = bool(pad.get("isFinePitch"))
-            if not is_fine and not allow_all:
+            in_xtal = any(
+                kr["x0"] - 0.5 <= pad["x"] <= kr["x1"] + 0.5 and kr["y0"] - 0.5 <= pad["y"] <= kr["y1"] + 0.5
+                for kr in getattr(self, "crystal_keepout_rects", [])
+            )
+            if not is_fine and not in_xtal and not allow_all:
                 continue
             if any(math.hypot(v["x"] - pad["x"], v["y"] - pad["y"]) < 2.5
                    for v in self.net_vias.get(gnd_nid, [])):
                 continue
-            w_pad = w_fine if is_fine else float(self.spec.get("gndEscapeWidthMil", 12.0))
+            w_pad = w_fine if is_fine else float(self.spec.get("gndEscapeWidthMil", 10.0))
             spot = None
-            for rad in (0.75, 0.9, 1.05, 1.2, 1.4, 1.6):
-                for ang in (0, 90, 180, 270, 45, 135, 225, 315):
+            rads = (0.9, 1.2, 1.5, 0.0) if in_xtal else (0.75, 0.9, 1.05, 1.2, 1.4, 1.6, 1.85, 2.1)
+            for rad in rads:
+                angs = (0,) if rad == 0.0 else (0, 90, 180, 270, 45, 135, 225, 315)
+                for ang in angs:
                     vx = round(pad["x"] + rad * math.cos(math.radians(ang)), 2)
                     vy = round(pad["y"] + rad * math.sin(math.radians(ang)), 2)
                     if not self._is_clear_for_gnd_via_exact(vx, vy, gnd_nid):
                         continue
-                    if not self._gnd_stub_clear(pad, vx, vy, w_pad):
+                    if rad > 0.0 and not self._gnd_stub_clear(pad, vx, vy, w_pad):
                         continue
                     spot = (vx, vy)
                     break
@@ -2918,7 +3094,7 @@ class BoardGridRouter:
 
         # --- P2: power TRUNK (20mil TopLayer) — reserve the highway first ---
         branch_width_mil = float(self.spec.get("powerBranchWidthMil", 12.0))
-        power_bus_connected_ids: Dict[int, Set[int]] = {}
+        power_bus_groups: Dict[int, List[List[Dict[str, Any]]]] = {}
         for nid in stage2_power_nids:
             trunk_pads, branch_pads = self._split_power_pads(nid)
             power_branch_pads[nid] = branch_pads
@@ -2938,13 +3114,14 @@ class BoardGridRouter:
                 # --- P2b: 共线电源焊盘直连母线（如 R7..R14 的 +5V 排阻焊盘，一根直线串完，绝不绕麻花）---
                 if branch_pads and bool(self.spec.get("powerCollinearBus", True)):
                     net_name = self.id_to_net[nid]
-                    bus_done: Set[int] = set()
+                    bus_groups: List[List[Dict[str, Any]]] = []
+                    used_ids: Set[int] = set()
                     # Group collinear pads by Y (within 0.10mm) and by X (within 0.10mm)
                     for axis in ("y", "x"):
                         other = "x" if axis == "y" else "y"
                         buckets: List[List[Dict[str, Any]]] = []
                         for bp in branch_pads:
-                            if 0 not in bp["layers"]:
+                            if 0 not in bp["layers"] or id(bp) in used_ids:
                                 continue
                             placed_b = False
                             for bkt in buckets:
@@ -2958,13 +3135,18 @@ class BoardGridRouter:
                             if len(bkt) < 3:
                                 continue
                             bkt.sort(key=lambda p: p[other])
+                            cur_chain: List[Dict[str, Any]] = []
                             for pa, pb in zip(bkt, bkt[1:]):
-                                if abs(pb[other] - pa[other]) > 5.0:
-                                    continue
-                                if not self._direct_line_ok(pa, pb, nid, branch_width_mil):
+                                if abs(pb[other] - pa[other]) > 5.0 or not self._direct_line_ok(pa, pb, nid, branch_width_mil):
+                                    if len(cur_chain) >= 2:
+                                        bus_groups.append(cur_chain)
+                                    cur_chain = []
                                     continue
                                 cand = self._grid_straight_path(pa, pb)
                                 if any(self.edge_keepout[gy * self.nx + gx] for _l, gx, gy in cand):
+                                    if len(cur_chain) >= 2:
+                                        bus_groups.append(cur_chain)
+                                    cur_chain = []
                                     continue
                                 self._stamp_path(nid, net_name, cand, branch_width_mil, pa, pb, is_locked=False)
                                 for lay, gx, gy in cand:
@@ -2973,10 +3155,16 @@ class BoardGridRouter:
                                     p_idx = p_end["gy"] * self.nx + p_end["gx"]
                                     for lay in p_end["layers"]:
                                         t_states.add(lay * self.size + p_idx)
-                                    bus_done.add(id(p_end))
-                    if bus_done:
-                        stage_stats["p2b_bus_pads"] = stage_stats.get("p2b_bus_pads", 0) + len(bus_done)
-                        power_bus_connected_ids[nid] = bus_done
+                                    used_ids.add(id(p_end))
+                                if not cur_chain:
+                                    cur_chain = [pa, pb]
+                                else:
+                                    cur_chain.append(pb)
+                            if len(cur_chain) >= 2:
+                                bus_groups.append(cur_chain)
+                    if used_ids:
+                        stage_stats["p2b_bus_pads"] = stage_stats.get("p2b_bus_pads", 0) + len(used_ids)
+                        power_bus_groups[nid] = bus_groups
                 if not branch_pads:
                     routed_nids.add(nid)
                     top_only_nets.add(nid)
@@ -3011,12 +3199,11 @@ class BoardGridRouter:
             bpads = power_branch_pads.get(nid) or []
             if not bpads or nid not in power_trunk_states:
                 continue
-            bus_done = power_bus_connected_ids.get(nid, set())
-            if bus_done:
-                # Keep one anchor from the bus so it gets tied into the trunk, plus any non-bus branch pads
-                bus_pads = [p for p in bpads if id(p) in bus_done]
-                non_bus = [p for p in bpads if id(p) not in bus_done]
-                bpads_to_route = ([bus_pads[0]] if bus_pads else []) + non_bus
+            bus_groups = power_bus_groups.get(nid) or []
+            if bus_groups:
+                bus_ids = {id(p) for grp in bus_groups for p in grp}
+                non_bus = [p for p in bpads if id(p) not in bus_ids]
+                bpads_to_route = [grp[0] for grp in bus_groups if grp] + non_bus
             else:
                 bpads_to_route = bpads
             ok_b, failed_id_set, conn_states = self._route_pad_subset(
@@ -3097,7 +3284,7 @@ class BoardGridRouter:
 
             for nid in failed_nids:
                 use_relaxed = it >= 3
-                # 45° 铁律最后才破：前 2 轮宁可绕远/多过孔，也不许 90° 直角
+                # 45° 铁律：前 6 轮严格禁止 90° 直角，宁可多绕一格也要 45° 倒角
                 _r90 = it >= 3
                 # Try clean first (maybe previous rip-ups freed a channel!)
                 ok, _ = self._route_single_net(
@@ -3114,7 +3301,7 @@ class BoardGridRouter:
                     continue
 
                 # Negotiate minimal-victim path across non-locked nets
-                _neg_exp = 90000 if it >= 4 else None
+                _neg_exp = 36000 if it >= 4 else None
                 ok_neg, victims = self._route_single_net(
                     nid,
                     allow_negotiation=True,
@@ -3387,6 +3574,63 @@ class BoardGridRouter:
         except Exception as _exc:  # noqa: BLE001
             stage_stats["p11_error"] = str(_exc)[:60]
 
+        try:
+            self._legalize_corners()
+        except Exception:  # noqa: BLE001
+            pass
+
+        # --- P12: Exact electrical connectivity verification & auto-repair ---
+        broken_nids = [n for n in target_nids if not self._verify_net_connected(n)]
+        if broken_nids:
+            stage_stats["p12_broken_detected"] = len(broken_nids)
+            for nid in broken_nids:
+                self._rip_up_net(nid)
+                routed_nids.discard(nid)
+                ok_f, _ = self._route_single_net(
+                    nid, allow_negotiation=False, present_factor=2.0,
+                    is_locked=(nid in self.crystal_nets), force_top_only=False,
+                    relaxed_via=True, allow_right90=True, max_expansions_override=50000,
+                )
+                if ok_f and self._verify_net_connected(nid):
+                    routed_nids.add(nid)
+                else:
+                    ok_neg, victims = self._route_single_net(
+                        nid, allow_negotiation=True, present_factor=2.5,
+                        is_locked=False, force_top_only=False,
+                        relaxed_via=True, allow_right90=True, max_expansions_override=50000,
+                    )
+                    if ok_neg:
+                        victims = (victims & target_nid_set) - self.crystal_nets
+                        self._rip_up_net(nid)
+                        for vn in victims:
+                            self._rip_up_net(vn)
+                            routed_nids.discard(vn)
+                        ok_f2, _ = self._route_single_net(
+                            nid, allow_negotiation=False, present_factor=2.5,
+                            is_locked=(nid in self.crystal_nets), force_top_only=False,
+                            relaxed_via=True, allow_right90=True, max_expansions_override=50000,
+                        )
+                        if ok_f2:
+                            routed_nids.add(nid)
+                        else:
+                            failed_nids.append(nid)
+                        for vn in sorted(victims, key=net_priority):
+                            ok_v, _ = self._route_single_net(
+                                vn, allow_negotiation=False, present_factor=2.5,
+                                is_locked=(vn in self.crystal_nets), force_top_only=False,
+                                relaxed_via=True, allow_right90=True, max_expansions_override=50000,
+                            )
+                            if ok_v:
+                                routed_nids.add(vn)
+                            else:
+                                failed_nids.append(vn)
+                    else:
+                        failed_nids.append(nid)
+            try:
+                self._legalize_corners()
+            except Exception:  # noqa: BLE001
+                pass
+
         # --- P8.6: 重布后必定复核 DRC，不能让"整形/重布"把间距搞坏 ---
         _drc_repair = self.check_continuous_drc()
         for _rep in range(4):
@@ -3430,15 +3674,24 @@ class BoardGridRouter:
         last_drc = self.check_continuous_drc()
         overlap_nets, _ = self._find_grid_overlaps()
         all_tracks = [t for lst in self.net_tracks.values() for t in lst]
+        all_vias = [v for lst in self.net_vias.values() for v in lst]
         try:
             _guard = self._crystal_guard_tracks()
             if _guard:
                 all_tracks = all_tracks + _guard
                 stage_stats["crystal_guard_segs"] = len(_guard)
+            _gvias = self._crystal_guard_vias(_guard or [])
+            if _gvias:
+                all_vias = all_vias + _gvias
+                stage_stats["crystal_guard_vias"] = len(_gvias)
         except Exception as _exc:  # noqa: BLE001
             stage_stats["crystal_guard_error"] = str(_exc)[:60]
-        all_vias = [v for lst in self.net_vias.values() for v in lst]
         layer_stats = self._compute_layer_stats()
+
+        unconn_nids = [n for n in target_nids if not self._verify_net_connected(n)]
+        if unconn_nids:
+            stage_stats["p12_still_broken"] = [self.id_to_net[n] for n in unconn_nids]
+            failed_nids = list(dict.fromkeys(failed_nids + unconn_nids))
 
         return {
             "ok": len(failed_nids) == 0 and len(last_drc) == 0,

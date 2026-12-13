@@ -878,3 +878,68 @@ def add_vias_and_rebuild_pour(
             timeout_ms=timeout_ms,
         )
     return res
+
+
+def apply_crystal_keepout_regions(
+    client: EdaCliClient,
+    session_id: str,
+    pcb_uuid: str,
+    keepout_rects: List[Dict[str, Any]],
+    timeout_ms: int = 120000,
+) -> Dict[str, Any]:
+    """
+    Create TopLayer (1) NO_WIRES(5) + NO_POURS(7) keepout regions under crystal bodies
+    using official pcb_PrimitiveRegion.create(), after deleting previous MYEDA_XTAL_KEEPOUT*.
+    """
+    js = r"""
+    const { pcbUuid, keepoutRects } = __CLI__.args;
+    const MM_TO_MIL = 39.37007874015748;
+    const mm2mil = (v) => Number(v) * MM_TO_MIL;
+
+    const tabId = await eda.dmt_EditorControl.openDocument(pcbUuid);
+    if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000))) {
+      throw new Error(`PCB_KEEPOUT_NOT_READY: pcbUuid=${pcbUuid}`);
+    }
+    try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (e) {}
+
+    let removedOld = 0;
+    for (let round = 0; round < 5; round++) {
+      const oldRegs = (await eda.pcb_PrimitiveRegion.getAll()) || [];
+      const oldIds = [];
+      for (const r of oldRegs) {
+        const rname = String((r.getState_RegionName && r.getState_RegionName()) || '');
+        if (!rname || /^MYEDA_XTAL_KEEPOUT/i.test(rname)) {
+          oldIds.push(r.getState_PrimitiveId());
+        }
+      }
+      if (oldIds.length === 0) break;
+      await eda.pcb_PrimitiveRegion.delete(oldIds);
+      removedOld += oldIds.length;
+    }
+
+    const created = [];
+    for (let i = 0; i < (keepoutRects || []).length; i++) {
+      const kr = keepoutRects[i];
+      const x0 = mm2mil(kr.x0);
+      const yTop = mm2mil(kr.y1);
+      const w = mm2mil(Number(kr.x1) - Number(kr.x0));
+      const h = mm2mil(Number(kr.y1) - Number(kr.y0));
+      if (w <= 1 || h <= 1) continue;
+      const poly = eda.pcb_MathPolygon.createPolygon(['R', x0, yTop, w, h, 0, 0]);
+      if (!poly) continue;
+      const rname = `MYEDA_XTAL_KEEPOUT_${i + 1}`;
+      const lay = Number(kr.layer || 1);
+      const rtypes = Array.isArray(kr.ruleType) ? kr.ruleType : [5, 7];
+      const regObj = await eda.pcb_PrimitiveRegion.create(lay, poly, rtypes, rname, 10, false);
+      if (regObj) {
+        created.push({ name: rname, layer: lay, primitiveId: regObj.getState_PrimitiveId() });
+      }
+    }
+    return { ok: true, removedOld, created };
+    """
+    return client.invoke_js(
+        session_id,
+        js,
+        args={"pcbUuid": pcb_uuid, "keepoutRects": keepout_rects},
+        timeout_ms=timeout_ms,
+    )

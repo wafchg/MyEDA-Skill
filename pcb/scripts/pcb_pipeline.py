@@ -28,6 +28,7 @@ from pcb_lint_layout import decide_layer_count, lint_pcb_layout
 from pcb_ops import (
     MIL_TO_MM,
     add_vias_and_rebuild_pour,
+    apply_crystal_keepout_regions,
     apply_gnd_copper_pour,
     apply_pcb_layout,
     apply_pcb_routing,
@@ -317,7 +318,17 @@ def run_route(
         )
         report["stages"]["step2Write"] = write_res
 
-        # 4. Step 3: Top/Bottom solid GND copper pour (auto-remove dead islands)
+        # 4. Step 3: Crystal Keepout Regions (NO_WIRES + NO_POURS) + Top/Bottom solid GND copper pour
+        xtal_keepouts = getattr(router, "crystal_keepout_rects", []) or []
+        if xtal_keepouts:
+            ko_res = apply_crystal_keepout_regions(
+                client=client,
+                session_id=sid,
+                pcb_uuid=pcb_uuid,
+                keepout_rects=xtal_keepouts,
+            )
+            report["stages"]["step3CrystalKeepout"] = ko_res
+
         gnd_net = str(route_spec.get("gndNet") or "GND")
         if pour_gnd:
             pour_res = apply_gnd_copper_pour(
@@ -386,37 +397,59 @@ def run_route(
                   timeout_ms=120000,
               )
               post_sum = _summarize_full_drc(post_drc)
-              if not post_sum["noConnections"]:
+              if not post_sum["noConnections"] and not post_sum["otherErrors"]:
                   break
               orphan_via_ids = [
-                  str(nc["obj1"])
-                  for nc in post_sum["noConnections"]
-                  if nc.get("obj1") and nc.get("obj1Type") in ("Via", "Track", "Line")
+                  str(item["obj1"])
+                  for item in (post_sum["noConnections"] + post_sum["otherErrors"])
+                  if item.get("obj1") and item.get("obj1Type") in ("Via", "Track", "Line")
               ]
+              orphan_via_ids.extend([
+                  str(item["obj2"])
+                  for item in post_sum["otherErrors"]
+                  if item.get("obj2") and item.get("obj2Type") in ("Via",)
+              ])
+              orphan_via_ids = list(dict.fromkeys(orphan_via_ids))
               if orphan_via_ids:
                 client.invoke_js(
                     sid,
                     f"""
 const ids = {json.dumps(orphan_via_ids)};
+const gndUpper = {json.dumps(gnd_net.upper())};
 const toDel = [];
 for (const id of ids) {{
   let hit = false;
   try {{
     const v = await eda.pcb_PrimitiveVia.get(id);
-    if (v && v.getState_ViaType && Number(v.getState_ViaType()) === 2) hit = true;
+    if (v) {{
+      const vNet = String((v.getState_Net && v.getState_Net()) || '').trim().toUpperCase();
+      const vType = v.getState_ViaType ? Number(v.getState_ViaType()) : 0;
+      if (vType === 2 || vNet === gndUpper) hit = true;
+    }}
   }} catch (e) {{}}
   if (!hit) {{
     try {{
       const t = await eda.pcb_PrimitiveLine.get(id);
-      if (t) hit = true;
+      if (t) {{
+        const tNet = String((t.getState_Net && t.getState_Net()) || '').trim().toUpperCase();
+        if (tNet === gndUpper) hit = true;
+      }}
     }} catch (e) {{}}
   }}
   if (hit) toDel.push(id);
 }}
 if (toDel.length) {{
-  for (const did of toDel) {{
-    try {{ await eda.pcb_PrimitiveVia.delete(did); }} catch (e) {{}}
-    try {{ await eda.pcb_PrimitiveLine.delete(did); }} catch (e) {{}}
+  for (let round = 0; round < 5; round++) {{
+    let anyLeft = false;
+    for (const did of toDel) {{
+      try {{ await eda.pcb_PrimitiveVia.delete(did); }} catch (e) {{}}
+      try {{ await eda.pcb_PrimitiveLine.delete(did); }} catch (e) {{}}
+    }}
+    for (const did of toDel) {{
+      try {{ if (await eda.pcb_PrimitiveVia.get(did)) anyLeft = true; }} catch (e) {{}}
+      try {{ if (await eda.pcb_PrimitiveLine.get(did)) anyLeft = true; }} catch (e) {{}}
+    }}
+    if (!anyLeft) break;
   }}
   await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 }}
@@ -448,6 +481,72 @@ return toDel.length;
                   break
               apply_pcb_routing(client, sid, pcb_uuid, r2_tracks, r2_vias, clear_existing=False)
               client.invoke_js(sid, "await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); return true;")
+
+            # 6b-final: Prune any remaining orphan GND vias/tracks in No Connection or Safe Spacing
+            try:
+                fin_drc = client.invoke_js(
+                    sid,
+                    "try { return await eda.pcb_Drc.checkDetailed(); } catch (e) { return {}; }",
+                    timeout_ms=120000,
+                )
+                fin_sum = _summarize_full_drc(fin_drc)
+                fin_orphans = list(dict.fromkeys([
+                    str(it["obj1"])
+                    for it in (fin_sum["noConnections"] + fin_sum["otherErrors"])
+                    if it.get("obj1") and it.get("obj1Type") in ("Via", "Track", "Line")
+                ] + [
+                    str(it["obj2"])
+                    for it in fin_sum["otherErrors"]
+                    if it.get("obj2") and it.get("obj2Type") in ("Via",)
+                ]))
+                if fin_orphans:
+                    client.invoke_js(
+                        sid,
+                        f"""
+const ids = {json.dumps(fin_orphans)};
+const gndUpper = {json.dumps(gnd_net.upper())};
+const toDel = [];
+for (const id of ids) {{
+  let hit = false;
+  try {{
+    const v = await eda.pcb_PrimitiveVia.get(id);
+    if (v) {{
+      const vNet = String((v.getState_Net && v.getState_Net()) || '').trim().toUpperCase();
+      const vType = v.getState_ViaType ? Number(v.getState_ViaType()) : 0;
+      if (vType === 2 || vNet === gndUpper) hit = true;
+    }}
+  }} catch (e) {{}}
+  if (!hit) {{
+    try {{
+      const t = await eda.pcb_PrimitiveLine.get(id);
+      if (t) {{
+        const tNet = String((t.getState_Net && t.getState_Net()) || '').trim().toUpperCase();
+        if (tNet === gndUpper) hit = true;
+      }}
+    }} catch (e) {{}}
+  }}
+  if (hit) toDel.push(id);
+}}
+if (toDel.length) {{
+  for (let r = 0; r < 5; r++) {{
+    let any = false;
+    for (const did of toDel) {{
+      try {{ await eda.pcb_PrimitiveVia.delete(did); }} catch (e) {{}}
+      try {{ await eda.pcb_PrimitiveLine.delete(did); }} catch (e) {{}}
+    }}
+    for (const did of toDel) {{
+      try {{ if (await eda.pcb_PrimitiveVia.get(did)) any = true; }} catch (e) {{}}
+      try {{ if (await eda.pcb_PrimitiveLine.get(did)) any = true; }} catch (e) {{}}
+    }}
+    if (!any) break;
+  }}
+  await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+}}
+return toDel.length;
+""",
+                    )
+            except Exception:  # noqa: BLE001
+                pass
 
         # 6c. 地脚兜底：铺铜到不了的 GND SMD 焊盘，在焊盘内部打"盘中地孔"接到底层铺铜。
         #     逐候选偏移做真机 DRC 判定，只保留零新增违规的位置（可复现、不靠手调）。
@@ -485,12 +584,7 @@ const fixed=[];
 let bestS=splitDrc(base);
 for (const r of targets){
   const [px,py,pw,ph]=r;
-  const cw=Math.max(0.0, pw/2-0.3), ch=Math.max(0.0, ph/2-0.3);
-  const offs=[[0,0]];
-  for (const fx of [-1,-0.5,0,0.5,1]) for (const fy of [-1,-0.5,0,0.5,1]) {
-    const o=[fx*cw, fy*ch];
-    if (o[0]!==0 || o[1]!==0) offs.push(o);
-  }
+  const offs=[[0,0],[0,-0.25],[0,0.25],[-0.25,0],[0.25,0]];
   let done=false;
   for (const o of offs){
     const vx=px+o[0], vy=py+o[1];
@@ -501,7 +595,10 @@ for (const r of targets){
     await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
     const cur=splitDrc(await drc());
     if (cur.nc<bestS.nc && cur.other<=bestS.other){ fixed.push([vx,vy]); bestS=cur; done=true; break; }
-    try{ await eda.pcb_PrimitiveVia.delete(created.getState_PrimitiveId?created.getState_PrimitiveId():created.id); }catch(e){}
+    const vidId = created.getState_PrimitiveId ? created.getState_PrimitiveId() : created.id;
+    for (let rr=0; rr<5; rr++){
+      try{ if (!(await eda.pcb_PrimitiveVia.get(vidId))) break; await eda.pcb_PrimitiveVia.delete(vidId); }catch(e){ break; }
+    }
     await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
   }
   if (!done) fixed.push([px,py,0]);
