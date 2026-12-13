@@ -2127,6 +2127,7 @@ class BoardGridRouter:
         allow_right90: bool = False,
         force_strict45: bool = False,
         prefer_cells: Optional[Set[int]] = None,
+        max_expansions_override: Optional[int] = None,
     ) -> Tuple[bool, Set[int]]:
         """
         Route all pairs of `nid` BEFORE stamping into global occupancy arrays so multi-pad nets
@@ -2220,7 +2221,7 @@ class BoardGridRouter:
                     present_factor=present_factor,
                     is_power=is_power,
                     target_states=t_states,
-                    max_expansions=45000 if relaxed_via else 28000,
+                    max_expansions=(max_expansions_override if max_expansions_override is not None else (45000 if relaxed_via else 28000)),
                     strict45=(True if force_strict45 else (not allow_right90)),
                     prefer_cells=prefer_cells,
                     merge_dir=_merge_dir,
@@ -2496,6 +2497,7 @@ class BoardGridRouter:
         relaxed_via: bool = False,
         seed_states: Optional[Set[int]] = None,
         seed_anchor_pad: Optional[Dict[str, Any]] = None,
+        allow_partial: bool = False,
     ) -> Tuple[bool, Set[int], Set[int]]:
         """
         Route a subset of pads for `nid` (either a Power Trunk in Stage 2 or Power Branches in Stage 4).
@@ -2519,6 +2521,7 @@ class BoardGridRouter:
             # Sort branch pads closest to seed_anchor_pad first so nearby branches chain cleanly
             remaining.sort(key=lambda p: math.hypot(p["x"] - seed_anchor_pad["x"], p["y"] - seed_anchor_pad["y"]))
             connected_pads_ref = [seed_anchor_pad]
+            failed_pads: List[Dict[str, Any]] = []
             for bp in remaining:
                 # Pick closest already-connected pad as heuristic guide
                 guide_p = min(connected_pads_ref, key=lambda t: math.hypot(bp["x"] - t["x"], bp["y"] - t["y"]))
@@ -2557,6 +2560,9 @@ class BoardGridRouter:
                         if path is not None:
                             break
                 if path is None:
+                    if allow_partial:
+                        failed_pads.append(bp)
+                        continue
                     return False, set(), connected_states
                 pending_segments.append((path, bp, guide_p))
                 connected_pads_ref.append(bp)
@@ -2639,6 +2645,8 @@ class BoardGridRouter:
         touched_foreign.discard(nid)
         for path, p_start, p_end in pending_segments:
             self._stamp_path(nid, net_name, path, width_mil, p_start, p_end, is_locked=is_locked)
+        if seed_states and seed_anchor_pad is not None and allow_partial:
+            return len(failed_pads) == 0, {id(p) for p in failed_pads}, connected_states
         return True, touched_foreign, connected_states
 
     def _gnd_stub_clear(self, pad: Dict[str, Any], vx: float, vy: float, wmil: float) -> bool:
@@ -2909,6 +2917,8 @@ class BoardGridRouter:
                 stage_stats["p1_to_cross"] += 1
 
         # --- P2: power TRUNK (20mil TopLayer) — reserve the highway first ---
+        branch_width_mil = float(self.spec.get("powerBranchWidthMil", 12.0))
+        power_bus_connected_ids: Dict[int, Set[int]] = {}
         for nid in stage2_power_nids:
             trunk_pads, branch_pads = self._split_power_pads(nid)
             power_branch_pads[nid] = branch_pads
@@ -2925,6 +2935,48 @@ class BoardGridRouter:
                 power_trunk_states[nid] = t_states
                 power_trunk_anchor[nid] = trunk_pads[0]
                 stage_stats["p2_trunk_ok"] += 1
+                # --- P2b: 共线电源焊盘直连母线（如 R7..R14 的 +5V 排阻焊盘，一根直线串完，绝不绕麻花）---
+                if branch_pads and bool(self.spec.get("powerCollinearBus", True)):
+                    net_name = self.id_to_net[nid]
+                    bus_done: Set[int] = set()
+                    # Group collinear pads by Y (within 0.10mm) and by X (within 0.10mm)
+                    for axis in ("y", "x"):
+                        other = "x" if axis == "y" else "y"
+                        buckets: List[List[Dict[str, Any]]] = []
+                        for bp in branch_pads:
+                            if 0 not in bp["layers"]:
+                                continue
+                            placed_b = False
+                            for bkt in buckets:
+                                if abs(bp[axis] - bkt[0][axis]) <= 0.10:
+                                    bkt.append(bp)
+                                    placed_b = True
+                                    break
+                            if not placed_b:
+                                buckets.append([bp])
+                        for bkt in buckets:
+                            if len(bkt) < 3:
+                                continue
+                            bkt.sort(key=lambda p: p[other])
+                            for pa, pb in zip(bkt, bkt[1:]):
+                                if abs(pb[other] - pa[other]) > 5.0:
+                                    continue
+                                if not self._direct_line_ok(pa, pb, nid, branch_width_mil):
+                                    continue
+                                cand = self._grid_straight_path(pa, pb)
+                                if any(self.edge_keepout[gy * self.nx + gx] for _l, gx, gy in cand):
+                                    continue
+                                self._stamp_path(nid, net_name, cand, branch_width_mil, pa, pb, is_locked=False)
+                                for lay, gx, gy in cand:
+                                    t_states.add(lay * self.size + gy * self.nx + gx)
+                                for p_end in (pa, pb):
+                                    p_idx = p_end["gy"] * self.nx + p_end["gx"]
+                                    for lay in p_end["layers"]:
+                                        t_states.add(lay * self.size + p_idx)
+                                    bus_done.add(id(p_end))
+                    if bus_done:
+                        stage_stats["p2b_bus_pads"] = stage_stats.get("p2b_bus_pads", 0) + len(bus_done)
+                        power_bus_connected_ids[nid] = bus_done
                 if not branch_pads:
                     routed_nids.add(nid)
                     top_only_nets.add(nid)
@@ -2954,14 +3006,22 @@ class BoardGridRouter:
                 stage_stats["p3_to_cross"] += 1
 
         # --- P4: power BRANCHES (12mil via feed into the trunk) --- (12mil via feed) — 在信号铺满前回填 (12mil, via-assisted feed into the trunk) ---
-        branch_width_mil = float(self.spec.get("powerBranchWidthMil", 12.0))
+        power_remaining_pads: Dict[int, List[Dict[str, Any]]] = {}
         for nid in stage2_power_nids:
             bpads = power_branch_pads.get(nid) or []
             if not bpads or nid not in power_trunk_states:
                 continue
-            ok_b, _, _ = self._route_pad_subset(
+            bus_done = power_bus_connected_ids.get(nid, set())
+            if bus_done:
+                # Keep one anchor from the bus so it gets tied into the trunk, plus any non-bus branch pads
+                bus_pads = [p for p in bpads if id(p) in bus_done]
+                non_bus = [p for p in bpads if id(p) not in bus_done]
+                bpads_to_route = ([bus_pads[0]] if bus_pads else []) + non_bus
+            else:
+                bpads_to_route = bpads
+            ok_b, failed_id_set, conn_states = self._route_pad_subset(
                 nid=nid,
-                pads=bpads,
+                pads=bpads_to_route,
                 width_mil=branch_width_mil,
                 allow_negotiation=False,
                 present_factor=1.0,
@@ -2970,19 +3030,47 @@ class BoardGridRouter:
                 relaxed_via=True,
                 seed_states=power_trunk_states[nid],
                 seed_anchor_pad=power_trunk_anchor[nid],
+                allow_partial=True,
             )
             if ok_b:
                 routed_nids.add(nid)
                 stage_stats["p4_branch_ok"] += 1
             else:
-                self._rip_up_net(nid)
-                pending_cross.append(nid)
-                stage_stats["p4_branch_cross"] += 1
+                rem = [p for p in bpads_to_route if id(p) in failed_id_set]
+                if len(rem) < len(bpads_to_route):
+                    # Keep trunk + bus + succeeded branches intact; only finish remaining pads in P5!
+                    power_trunk_states[nid] = conn_states
+                    power_remaining_pads[nid] = rem
+                    pending_cross.append(nid)
+                    stage_stats["p4_branch_partial"] = stage_stats.get("p4_branch_partial", 0) + 1
+                else:
+                    self._rip_up_net(nid)
+                    pending_cross.append(nid)
+                    stage_stats["p4_branch_cross"] += 1
 
         # --- P5: 串层 — only what TopLayer could not finish gets vias ---
         for nid in list(dict.fromkeys(pending_cross)):
             if nid in routed_nids:
                 continue
+            if nid in power_remaining_pads and nid in power_trunk_states:
+                ok_rem, _, _ = self._route_pad_subset(
+                    nid=nid,
+                    pads=power_remaining_pads[nid],
+                    width_mil=branch_width_mil,
+                    allow_negotiation=False,
+                    present_factor=1.0,
+                    is_locked=False,
+                    force_top_only=False,
+                    relaxed_via=True,
+                    seed_states=power_trunk_states[nid],
+                    seed_anchor_pad=power_trunk_anchor[nid],
+                    allow_partial=False,
+                )
+                if ok_rem:
+                    routed_nids.add(nid)
+                    stage_stats["p5_cross_ok"] += 1
+                    continue
+                self._rip_up_net(nid)
             ok, _ = self._route_single_net(
                 nid,
                 allow_negotiation=False,
@@ -3026,6 +3114,7 @@ class BoardGridRouter:
                     continue
 
                 # Negotiate minimal-victim path across non-locked nets
+                _neg_exp = 90000 if it >= 4 else None
                 ok_neg, victims = self._route_single_net(
                     nid,
                     allow_negotiation=True,
@@ -3034,6 +3123,7 @@ class BoardGridRouter:
                     force_top_only=False,
                     relaxed_via=use_relaxed,
                     allow_right90=_r90,
+                    max_expansions_override=_neg_exp,
                 )
                 if not ok_neg:
                     next_failed.append(nid)
@@ -3080,6 +3170,7 @@ class BoardGridRouter:
                         next_failed.append(v_nid)
 
             failed_nids = list(dict.fromkeys(next_failed))
+        stage_stats["loop1_failed"] = [self.id_to_net[n] for n in failed_nids]
 
         # --- Loop 2: Post-Convergence Continuous-Geometry DRC Polish (until 0 DRC!) ---
         last_drc = self.check_continuous_drc()
@@ -3170,6 +3261,50 @@ class BoardGridRouter:
                     )
                     if ok_r:
                         break
+                if not ok_r:
+                    ok_neg, victims = self._route_single_net(
+                        nid,
+                        allow_negotiation=True,
+                        present_factor=2.5 + 0.5 * rnd,
+                        is_locked=False,
+                        force_top_only=False,
+                        relaxed_via=True,
+                        force_strict45=False,
+                    )
+                    if ok_neg:
+                        victims = (victims & target_nid_set) - self.crystal_nets
+                        shared_cells = list(self.net_core_cells.get(nid, ()))
+                        self._rip_up_net(nid)
+                        for v_nid in victims:
+                            if v_nid in routed_nids:
+                                self._rip_up_net(v_nid)
+                                routed_nids.discard(v_nid)
+                        for lay, idx in shared_cells:
+                            gy, gx = divmod(idx, self.nx)
+                            self._bump_history(lay, gx, gy, amount=1.0, radius=1)
+                        ok_r, _ = self._route_single_net(
+                            nid,
+                            allow_negotiation=False,
+                            present_factor=2.5 + 0.5 * rnd,
+                            is_locked=(nid in self.crystal_nets),
+                            force_top_only=False,
+                            relaxed_via=True,
+                            force_strict45=False,
+                        )
+                        for v_nid in sorted(victims, key=net_priority):
+                            ok_v, _ = self._route_single_net(
+                                v_nid,
+                                allow_negotiation=False,
+                                present_factor=2.5 + 0.5 * rnd,
+                                is_locked=(v_nid in self.crystal_nets),
+                                force_top_only=False,
+                                relaxed_via=True,
+                                force_strict45=False,
+                            )
+                            if ok_v:
+                                routed_nids.add(v_nid)
+                            else:
+                                failed_nids = list(dict.fromkeys(failed_nids + [v_nid]))
                 if ok_r:
                     routed_nids.add(nid)
                     fixed_any = True
@@ -3181,6 +3316,76 @@ class BoardGridRouter:
                 pass
             if not fixed_any:
                 break
+
+        # --- P8.5b: Recover any net dropped during P8.5 corner re-routing ---
+        for _rec_it in range(1, 6):
+            if not failed_nids:
+                break
+            _next_fail: List[int] = []
+            _pf = 1.5 + 0.5 * _rec_it
+            for nid in failed_nids:
+                if nid in routed_nids:
+                    continue
+                ok_c, _ = self._route_single_net(
+                    nid, allow_negotiation=False, present_factor=_pf,
+                    is_locked=(nid in self.crystal_nets), force_top_only=False,
+                    relaxed_via=True, allow_right90=True, max_expansions_override=90000,
+                )
+                if ok_c:
+                    routed_nids.add(nid)
+                    continue
+                ok_neg, victims = self._route_single_net(
+                    nid, allow_negotiation=True, present_factor=_pf,
+                    is_locked=False, force_top_only=False,
+                    relaxed_via=True, allow_right90=True, max_expansions_override=90000,
+                )
+                if not ok_neg:
+                    _next_fail.append(nid)
+                    continue
+                victims = (victims & target_nid_set) - self.crystal_nets
+                shared_cells = list(self.net_core_cells.get(nid, ()))
+                self._rip_up_net(nid)
+                for v_nid in victims:
+                    if v_nid in routed_nids:
+                        self._rip_up_net(v_nid)
+                        routed_nids.discard(v_nid)
+                for lay, idx in shared_cells:
+                    gy, gx = divmod(idx, self.nx)
+                    self._bump_history(lay, gx, gy, amount=1.0, radius=1)
+                ok_c2, _ = self._route_single_net(
+                    nid, allow_negotiation=False, present_factor=_pf,
+                    is_locked=(nid in self.crystal_nets), force_top_only=False,
+                    relaxed_via=True, allow_right90=True, max_expansions_override=90000,
+                )
+                if ok_c2:
+                    routed_nids.add(nid)
+                else:
+                    _next_fail.append(nid)
+                for v_nid in sorted(victims, key=net_priority):
+                    ok_v, _ = self._route_single_net(
+                        v_nid, allow_negotiation=False, present_factor=_pf,
+                        is_locked=(v_nid in self.crystal_nets), force_top_only=False,
+                        relaxed_via=True, allow_right90=True, max_expansions_override=90000,
+                    )
+                    if ok_v:
+                        routed_nids.add(v_nid)
+                    else:
+                        _next_fail.append(v_nid)
+            failed_nids = list(dict.fromkeys(_next_fail))
+
+        # --- P9 / P10 / P11: Run BEFORE final DRC repair so any spacing issues are caught & fixed ---
+        try:
+            stage_stats.update({"p9_" + k: v for k, v in self._center_pad_exits().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p9_error"] = str(_exc)[:60]
+        try:
+            stage_stats.update({"p10_" + k: v for k, v in self._prune_dangling().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p10_error"] = str(_exc)[:60]
+        try:
+            stage_stats.update({"p11_" + k: v for k, v in self._route_diff_pairs().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p11_error"] = str(_exc)[:60]
 
         # --- P8.6: 重布后必定复核 DRC，不能让"整形/重布"把间距搞坏 ---
         _drc_repair = self.check_continuous_drc()
@@ -3222,19 +3427,6 @@ class BoardGridRouter:
             if not _improved:
                 break
 
-        try:
-            stage_stats.update({"p9_" + k: v for k, v in self._center_pad_exits().items()})
-        except Exception as _exc:  # noqa: BLE001
-            stage_stats["p9_error"] = 1
-        try:
-            stage_stats.update({"p10_" + k: v for k, v in self._prune_dangling().items()})
-        except Exception as _exc:  # noqa: BLE001
-            stage_stats["p10_error"] = 1
-        try:
-            stage_stats.update({"p11_" + k: v for k, v in self._route_diff_pairs().items()})
-        except Exception as _exc:  # noqa: BLE001
-            stage_stats["p11_error"] = str(_exc)[:60]
-
         last_drc = self.check_continuous_drc()
         overlap_nets, _ = self._find_grid_overlaps()
         all_tracks = [t for lst in self.net_tracks.values() for t in lst]
@@ -3243,8 +3435,8 @@ class BoardGridRouter:
             if _guard:
                 all_tracks = all_tracks + _guard
                 stage_stats["crystal_guard_segs"] = len(_guard)
-        except Exception:  # noqa: BLE001
-            stage_stats["crystal_guard_error"] = 1
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["crystal_guard_error"] = str(_exc)[:60]
         all_vias = [v for lst in self.net_vias.values() for v in lst]
         layer_stats = self._compute_layer_stats()
 

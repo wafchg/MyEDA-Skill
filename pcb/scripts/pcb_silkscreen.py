@@ -287,7 +287,7 @@ def compute_silkscreen_placements(
             )
 
             # Snug search rings around all 4 sides (close to silkscreen outline without sticking!)
-            gaps = (0.22, 0.36, 0.54, 0.80, 1.15, 1.65, 2.30, 3.20)
+            gaps = (0.18, 0.28, 0.42, 0.62, 0.90, 1.25, 1.75, 2.40, 3.20)
             shifts = (0.0, -0.4, 0.4, -0.9, 0.9, -1.6, 1.6)
 
             for rot in (0, 90):
@@ -302,8 +302,9 @@ def compute_silkscreen_placements(
                         sh_pen = abs(sh) * 1.85
                         # Top
                         side_centers.append((ccx + sh, cy1 + gap + th / 2.0, sh_pen))
-                        # Bottom
-                        side_centers.append((ccx + sh, cy0 - gap - th / 2.0, sh_pen + 0.08))
+                        # Bottom (stronger preference for Top in horizontal banks so R7-R14 stay on the same side!)
+                        bot_extra = 1.35 if in_h_bank else 0.08
+                        side_centers.append((ccx + sh, cy0 - gap - th / 2.0, sh_pen + bot_extra))
                         # Left (penalize side placement inside horizontal banks so R7-R14 stay aligned on Top/Bottom!)
                         lr_extra = 2.6 if in_h_bank else 0.12
                         side_centers.append((cx0 - gap - tw / 2.0, ccy + sh, sh_pen + lr_extra))
@@ -334,7 +335,7 @@ def compute_silkscreen_placements(
                             od = _rect_rect_dist(tx0, ty0, tx1, ty1, rx0, ry0, rx1, ry1)
                             if od < min_other:
                                 min_other = od
-                        ambig_pen = max(0.0, (own_dist - min_other + 0.30)) * 3.0
+                        ambig_pen = max(0.0, (own_dist - min_other + 0.45)) * 6.0
                         center_pen = (abs(cand_cx - ccx) + abs(cand_cy - ccy)) * 0.10
 
                         score = own_dist * 3.0 + side_pen + rot_pen + font_pen + ambig_pen + center_pen
