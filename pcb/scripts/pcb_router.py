@@ -506,9 +506,19 @@ class BoardGridRouter:
                 self.via_pad_block[idx] = -2
         for gy in range(self.ny):
             row = gy * self.nx
+            _wy = self.bo["y"] + gy * self.grid_mm
             for gx in range(self.nx):
                 if gx < vrad_edge or gx >= self.nx - vrad_edge or gy < vrad_edge or gy >= self.ny - vrad_edge:
                     self.via_pad_block[row + gx] = -2
+                # Block narrow strip above top edge connectors (y >= bo.y + bo.height - 1.4mm) so tracks don't wrap over H1
+                if _wy >= self.bo["y"] + self.bo["height"] - 1.4:
+                    idx_e = row + gx
+                    self.edge_keepout[idx_e] = 1
+                    self.static_pad_block[0][idx_e] = -2
+                    self.static_pad_block[1][idx_e] = -2
+                    self.static_pad_block_pwr[0][idx_e] = -2
+                    self.static_pad_block_pwr[1][idx_e] = -2
+                    self.via_pad_block[idx_e] = -2
 
         # Crystal + load-capacitor island keepout (TopLayer NO_POURS over entire Y+C island)
         self.crystal_keepout_rects: List[Dict[str, Any]] = []
@@ -542,28 +552,20 @@ class BoardGridRouter:
                     "y1": round(iy1, 3),
                 })
             # Block BOTH TopLayer and BottomLayer non-crystal routing + vias inside the crystal island
-            # Also reserve 0.65mm outer margin on TopLayer for the dense GND guard-via ring
-            gx0, gy0 = self.mm_to_grid(ix0 - 0.55, iy0 - 0.65)
-            gx1, gy1 = self.mm_to_grid(ix1 + 0.55, iy1 + 0.55)
+            # Reserve 0.75mm outer guard-via ring on top/right/bottom (keep left at ix0 so U2.18/19 P2.0/P2.1 have fanout room!)
+            gx0, gy0 = self.mm_to_grid(ix0 - 0.10, iy0 - 0.75)
+            gx1, gy1 = self.mm_to_grid(ix1 + 0.75, iy1 + 0.75)
             for gy in range(max(0, gy0), min(self.ny, gy1 + 1)):
                 row = gy * self.nx
                 for gx in range(max(0, gx0), min(self.nx, gx1 + 1)):
                     idx = row + gx
-                    wx, wy = self.grid_to_mm(gx, gy)
-                    in_core = (ix0 + 0.2 <= wx <= ix1 - 0.2 and iy0 + 0.2 <= wy <= iy1 - 0.2)
-                    if in_core:
-                        for _bl in (0, 1):
-                            if self.static_pad_block[_bl][idx] == -1:
-                                self.static_pad_block[_bl][idx] = -3
-                            if self.static_pad_block_pwr[_bl][idx] == -1:
-                                self.static_pad_block_pwr[_bl][idx] = -3
-                        if self.via_pad_block[idx] == -1:
-                            self.via_pad_block[idx] = -3
-                    else:
-                        if self.static_pad_block[0][idx] == -1:
-                            self.static_pad_block[0][idx] = -3
-                        if self.static_pad_block_pwr[0][idx] == -1:
-                            self.static_pad_block_pwr[0][idx] = -3
+                    for _bl in (0, 1):
+                        if self.static_pad_block[_bl][idx] == -1:
+                            self.static_pad_block[_bl][idx] = -3
+                        if self.static_pad_block_pwr[_bl][idx] == -1:
+                            self.static_pad_block_pwr[_bl][idx] = -3
+                    if self.via_pad_block[idx] == -1:
+                        self.via_pad_block[idx] = -3
 
     def _net_width_mil(self, net_name: str, pads: List[Dict[str, Any]]) -> float:
         nu = net_name.strip().upper()
@@ -1796,9 +1798,14 @@ class BoardGridRouter:
                 gnd_nid = nid
                 break
         cand_pts: List[Tuple[float, float]] = []
+        # Sample 1.0mm-spaced points directly ON the GND guard ring segments first!
         for tr in guard_tracks:
-            cand_pts.append((float(tr["x1"]), float(tr["y1"])))
-            cand_pts.append((0.5 * (float(tr["x1"]) + float(tr["x2"])), 0.5 * (float(tr["y1"]) + float(tr["y2"]))))
+            tx1, ty1, tx2, ty2 = float(tr["x1"]), float(tr["y1"]), float(tr["x2"]), float(tr["y2"])
+            seg_l = math.hypot(tx2 - tx1, ty2 - ty1)
+            n_pts = max(1, int(round(seg_l / 1.0)))
+            for k_pt in range(n_pts + 1):
+                u_t = k_pt / n_pts
+                cand_pts.append((tx1 + u_t * (tx2 - tx1), ty1 + u_t * (ty2 - ty1)))
         # Fallback: search around crystal pad bounding box perimeter even if guard ring was skipped
         xpads = [
             p for p in self.all_pads
@@ -1906,14 +1913,54 @@ class BoardGridRouter:
                                           t2["x1"], t2["y1"], t2["x2"], t2["y2"])
                         if not (0.005 < d < 0.32):
                             continue
-                        # Try dropping the shorter segment first, then the longer
-                        for drop_idx in ((j, i) if L2 <= L1 else (i, j)):
+                        # Try dropping the shorter segment first; if that breaks connectivity,
+                        # try snapping neighbor endpoints from the dropped segment onto the kept segment!
+                        for drop_idx, keep_idx in ((j, i), (i, j)) if L2 <= L1 else ((i, j), (j, i)):
                             saved = tl.pop(drop_idx)
                             if self._verify_net_connected(nid):
                                 removed += 1
                                 changed = True
                                 break
                             tl.insert(drop_idx, saved)
+                            # Try bridging endpoints of `saved` onto `kept` segment
+                            kept = tl[keep_idx]
+                            k_dx, k_dy = kept["x2"] - kept["x1"], kept["y2"] - kept["y1"]
+                            k_len2 = k_dx * k_dx + k_dy * k_dy
+                            if k_len2 < 1e-9:
+                                continue
+                            lay_s = int(saved["layer"])
+                            edits_snap = []
+                            for sx, sy in ((saved["x1"], saved["y1"]), (saved["x2"], saved["y2"])):
+                                proj_t = ((sx - kept["x1"]) * k_dx + (sy - kept["y1"]) * k_dy) / k_len2
+                                proj_t = max(0.0, min(1.0, proj_t))
+                                px_t = round(kept["x1"] + proj_t * k_dx, 4)
+                                py_t = round(kept["y1"] + proj_t * k_dy, 4)
+                                for idx_n, tn in enumerate(tl):
+                                    if idx_n == drop_idx or idx_n == keep_idx or int(tn["layer"]) != lay_s:
+                                        continue
+                                    for en in (0, 1):
+                                        exn = tn["x1"] if en == 0 else tn["x2"]
+                                        eyn = tn["y1"] if en == 0 else tn["y2"]
+                                        if math.hypot(exn - sx, eyn - sy) <= 0.03:
+                                            edits_snap.append((idx_n, en, exn, eyn, px_t, py_t))
+                            if edits_snap:
+                                for idx_n, en, _ox, _oy, nx_t, ny_t in edits_snap:
+                                    if en == 0:
+                                        tl[idx_n]["x1"], tl[idx_n]["y1"] = nx_t, ny_t
+                                    else:
+                                        tl[idx_n]["x2"], tl[idx_n]["y2"] = nx_t, ny_t
+                                tl.pop(drop_idx)
+                                if self._verify_net_connected(nid):
+                                    removed += 1
+                                    changed = True
+                                    break
+                                # Revert on failure
+                                tl.insert(drop_idx, saved)
+                                for idx_n, en, ox, oy, _nx_t, _ny_t in edits_snap:
+                                    if en == 0:
+                                        tl[idx_n]["x1"], tl[idx_n]["y1"] = ox, oy
+                                    else:
+                                        tl[idx_n]["x2"], tl[idx_n]["y2"] = ox, oy
                         if changed:
                             break
                     if changed:
@@ -2281,7 +2328,10 @@ class BoardGridRouter:
             for p_i, p in enumerate(pads):
                 if (lay - 1) not in p["layers"]:
                     continue
-                if _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) <= 0.05:
+                if len(p["layers"]) == 2:
+                    if _pt_seg_dist(p["x"], p["y"], x1, y1, x2, y2) <= 0.35:
+                        union(p_i, n1)
+                elif _seg_rect_dist(x1, y1, x2, y2, p["rx0"], p["ry0"], p["rx1"], p["ry1"]) <= 0.05:
                     union(p_i, n1)
 
         for v in vias:
@@ -3361,6 +3411,54 @@ class BoardGridRouter:
                 pending_cross.append(nid)
                 stage_stats["p1_to_cross"] += 1
 
+        # --- P1b: Lock Crystal DiffPair + Guard Ring + 1mm Guard Vias FIRST before all other nets ---
+        _xtal_guarded_early = False
+        try:
+            self._route_diff_pairs()
+            _guard_early = self._crystal_guard_tracks()
+            _gvias_early = self._crystal_guard_vias(_guard_early or [])
+            if _guard_early or _gvias_early:
+                _xtal_guarded_early = True
+                gnd_nid_e = -99
+                for nm_e, nid_e in self.net_to_id.items():
+                    if nm_e.strip().upper() in _GND_NAMES:
+                        gnd_nid_e = nid_e
+                        break
+                if _guard_early:
+                    self.net_tracks.setdefault(gnd_nid_e, []).extend(_guard_early)
+                    stage_stats["crystal_guard_segs"] = len(_guard_early)
+                    for gt in _guard_early:
+                        gl_len = max(1, int(math.ceil(math.hypot(gt["x2"] - gt["x1"], gt["y2"] - gt["y1"]) / (self.grid_mm * 0.5))))
+                        for ks in range(gl_len + 1):
+                            us = ks / gl_len
+                            gx_s, gy_s = self.mm_to_grid(gt["x1"] + us * (gt["x2"] - gt["x1"]), gt["y1"] + us * (gt["y2"] - gt["y1"]))
+                            for dx, dy in self._off_sig_halo:
+                                xx, yy = gx_s + dx, gy_s + dy
+                                if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                                    idx_g = yy * self.nx + xx
+                                    self.locked_halo[0][idx_g] += 1
+                                    self.halo_count[0][idx_g] += 1
+                            if 0 <= gx_s < self.nx and 0 <= gy_s < self.ny:
+                                self.core_count[0][gy_s * self.nx + gx_s] += 1
+                if _gvias_early:
+                    self.net_vias.setdefault(gnd_nid_e, []).extend(_gvias_early)
+                    stage_stats["crystal_guard_vias"] = len(_gvias_early)
+                    for gv in _gvias_early:
+                        vgx, vgy = self.mm_to_grid(float(gv["x"]), float(gv["y"]))
+                        for dx, dy in self._off_via_near:
+                            xx, yy = vgx + dx, vgy + dy
+                            if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                                self.via_near_count[yy * self.nx + xx] += 1
+                        for vlay in (0, 1):
+                            for dx, dy in self._off_via_halo:
+                                xx, yy = vgx + dx, vgy + dy
+                                if 0 <= xx < self.nx and 0 <= yy < self.ny:
+                                    idx_v = yy * self.nx + xx
+                                    self.locked_halo[vlay][idx_v] += 1
+                                    self.halo_count[vlay][idx_v] += 1
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["crystal_guard_early_err"] = str(_exc)[:60]
+
         # --- P2: power TRUNK (20mil TopLayer) — reserve the highway first ---
         branch_width_mil = float(self.spec.get("powerBranchWidthMil", 12.0))
         power_bus_groups: Dict[int, List[List[Dict[str, Any]]]] = {}
@@ -3953,17 +4051,18 @@ class BoardGridRouter:
         overlap_nets, _ = self._find_grid_overlaps()
         all_tracks = [t for lst in self.net_tracks.values() for t in lst]
         all_vias = [v for lst in self.net_vias.values() for v in lst]
-        try:
-            _guard = self._crystal_guard_tracks()
-            if _guard:
-                all_tracks = all_tracks + _guard
-                stage_stats["crystal_guard_segs"] = len(_guard)
-            _gvias = self._crystal_guard_vias(_guard or [])
-            if _gvias:
-                all_vias = all_vias + _gvias
-                stage_stats["crystal_guard_vias"] = len(_gvias)
-        except Exception as _exc:  # noqa: BLE001
-            stage_stats["crystal_guard_error"] = str(_exc)[:60]
+        if not _xtal_guarded_early:
+            try:
+                _guard = self._crystal_guard_tracks()
+                if _guard:
+                    all_tracks = all_tracks + _guard
+                    stage_stats["crystal_guard_segs"] = len(_guard)
+                _gvias = self._crystal_guard_vias(_guard or [])
+                if _gvias:
+                    all_vias = all_vias + _gvias
+                    stage_stats["crystal_guard_vias"] = len(_gvias)
+            except Exception as _exc:  # noqa: BLE001
+                stage_stats["crystal_guard_error"] = str(_exc)[:60]
         layer_stats = self._compute_layer_stats()
 
         unconn_nids = [n for n in target_nids if not self._verify_net_connected(n)]
