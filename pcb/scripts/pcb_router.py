@@ -542,19 +542,28 @@ class BoardGridRouter:
                     "y1": round(iy1, 3),
                 })
             # Block BOTH TopLayer and BottomLayer non-crystal routing + vias inside the crystal island
-            gx0, gy0 = self.mm_to_grid(ix0 + 0.2, iy0 + 0.2)
-            gx1, gy1 = self.mm_to_grid(ix1 - 0.2, iy1 - 0.2)
+            # Also reserve 0.65mm outer margin on TopLayer for the dense GND guard-via ring
+            gx0, gy0 = self.mm_to_grid(ix0 - 0.55, iy0 - 0.65)
+            gx1, gy1 = self.mm_to_grid(ix1 + 0.55, iy1 + 0.55)
             for gy in range(max(0, gy0), min(self.ny, gy1 + 1)):
                 row = gy * self.nx
                 for gx in range(max(0, gx0), min(self.nx, gx1 + 1)):
                     idx = row + gx
-                    for _bl in (0, 1):
-                        if self.static_pad_block[_bl][idx] == -1:
-                            self.static_pad_block[_bl][idx] = -3
-                        if self.static_pad_block_pwr[_bl][idx] == -1:
-                            self.static_pad_block_pwr[_bl][idx] = -3
-                    if self.via_pad_block[idx] == -1:
-                        self.via_pad_block[idx] = -3
+                    wx, wy = self.grid_to_mm(gx, gy)
+                    in_core = (ix0 + 0.2 <= wx <= ix1 - 0.2 and iy0 + 0.2 <= wy <= iy1 - 0.2)
+                    if in_core:
+                        for _bl in (0, 1):
+                            if self.static_pad_block[_bl][idx] == -1:
+                                self.static_pad_block[_bl][idx] = -3
+                            if self.static_pad_block_pwr[_bl][idx] == -1:
+                                self.static_pad_block_pwr[_bl][idx] = -3
+                        if self.via_pad_block[idx] == -1:
+                            self.via_pad_block[idx] = -3
+                    else:
+                        if self.static_pad_block[0][idx] == -1:
+                            self.static_pad_block[0][idx] = -3
+                        if self.static_pad_block_pwr[0][idx] == -1:
+                            self.static_pad_block_pwr[0][idx] = -3
 
     def _net_width_mil(self, net_name: str, pads: List[Dict[str, Any]]) -> float:
         nu = net_name.strip().upper()
@@ -1223,6 +1232,133 @@ class BoardGridRouter:
                 return True
         return False
 
+    def _align_pad_vias(self) -> Dict[str, int]:
+        """若矩形焊盘到过孔之间仅有 2~3 段小折线（如 P3.0），且把过孔对齐到焊盘中线合法，则直接挪过孔拉直。"""
+        st = {"aligned": 0, "skip": 0}
+        clr = self.clearance_mm * 0.9
+        via_r = self.via_dia_mm / 2.0
+        for pad in self.all_pads:
+            nid = pad.get("netId")
+            if nid is None or nid < 0:
+                continue
+            pw, ph = float(pad["width"]), float(pad["height"])
+            if abs(pw - ph) <= 0.05:
+                continue
+            segs = self.net_tracks.get(nid) or []
+            vias = self.net_vias.get(nid) or []
+            if not segs or not vias:
+                continue
+            lay = 1 if 0 in pad["layers"] else 2
+            other_lay = 2 if lay == 1 else 1
+            px, py = float(pad["x"]), float(pad["y"])
+            is_vert = ph > pw + 0.05
+            for v in vias:
+                vx, vy = float(v["x"]), float(v["y"])
+                if is_vert:
+                    if not (0.02 < abs(vx - px) <= 0.35 and 0.4 <= abs(vy - py) <= 4.0):
+                        continue
+                    nvx, nvy = px, vy
+                else:
+                    if not (0.02 < abs(vy - py) <= 0.35 and 0.4 <= abs(vx - px) <= 4.0):
+                        continue
+                    nvx, nvy = vx, py
+                # Find short chain on `lay` between pad center (~0.15mm) and via (~0.05mm)
+                pad_segs = [
+                    (si, t) for si, t in enumerate(segs)
+                    if int(t["layer"]) == lay
+                    and (math.hypot(t["x1"] - px, t["y1"] - py) <= 0.15 or math.hypot(t["x2"] - px, t["y2"] - py) <= 0.15)
+                ]
+                via_segs = [
+                    (si, t) for si, t in enumerate(segs)
+                    if int(t["layer"]) == lay
+                    and (math.hypot(t["x1"] - vx, t["y1"] - vy) <= 0.05 or math.hypot(t["x2"] - vx, t["y2"] - vy) <= 0.05)
+                ]
+                if len(pad_segs) != 1 or len(via_segs) != 1:
+                    continue
+                # Collect chain from pad_segs[0] to via_segs[0] up to 4 segments
+                chain_idx = [pad_segs[0][0]]
+                cur_pt = (pad_segs[0][1]["x2"], pad_segs[0][1]["y2"]) if math.hypot(pad_segs[0][1]["x1"] - px, pad_segs[0][1]["y1"] - py) <= 0.15 else (pad_segs[0][1]["x1"], pad_segs[0][1]["y1"])
+                ok_chain = False
+                for _step in range(4):
+                    if math.hypot(cur_pt[0] - vx, cur_pt[1] - vy) <= 0.05:
+                        ok_chain = True
+                        break
+                    nxts = [
+                        (si, t) for si, t in enumerate(segs)
+                        if int(t["layer"]) == lay and si not in chain_idx
+                        and (math.hypot(t["x1"] - cur_pt[0], t["y1"] - cur_pt[1]) <= 0.03 or math.hypot(t["x2"] - cur_pt[0], t["y2"] - cur_pt[1]) <= 0.03)
+                    ]
+                    if len(nxts) != 1:
+                        break
+                    si_n, tn = nxts[0]
+                    chain_idx.append(si_n)
+                    cur_pt = (tn["x2"], tn["y2"]) if math.hypot(tn["x1"] - cur_pt[0], tn["y1"] - cur_pt[1]) <= 0.03 else (tn["x1"], tn["y1"])
+                if not ok_chain or len(chain_idx) < 2:
+                    continue
+                # Check via clearance at (nvx, nvy) ignoring `v` itself
+                v_ok = True
+                for vlist in self.net_vias.values():
+                    for ev in vlist:
+                        if ev is v:
+                            continue
+                        if math.hypot(nvx - float(ev["x"]), nvy - float(ev["y"])) < self.via_dia_mm + self.gnd_via_clearance_mm:
+                            v_ok = False
+                            break
+                    if not v_ok:
+                        break
+                if not v_ok:
+                    continue
+                for p2 in self.all_pads:
+                    pad_req = via_r + (0.25 if p2["netId"] == nid else (self.gnd_hole_clearance_mm if len(p2["layers"]) == 2 else self.gnd_pad_clearance_mm))
+                    if _pt_rect_dist(nvx, nvy, p2["rx0"], p2["ry0"], p2["rx1"], p2["ry1"]) < pad_req:
+                        v_ok = False
+                        break
+                if not v_ok:
+                    continue
+                for nid2, tlist in self.net_tracks.items():
+                    if nid2 == nid:
+                        continue
+                    for t2 in tlist:
+                        hwt = float(t2["widthMil"]) * MIL_TO_MM / 2.0
+                        if _pt_seg_dist(nvx, nvy, t2["x1"], t2["y1"], t2["x2"], t2["y2"]) < via_r + hwt + self.gnd_track_clearance_mm:
+                            v_ok = False
+                            break
+                    if not v_ok:
+                        break
+                if not v_ok:
+                    continue
+                w = float(segs[chain_idx[0]]["widthMil"])
+                if not self._seg_free_mm(px, py, nvx, nvy, nid, lay, w, clr=clr):
+                    continue
+                # Check other_lay segments connected to (vx, vy)
+                other_adj = []
+                for si_o, to in enumerate(segs):
+                    if int(to["layer"]) != other_lay:
+                        continue
+                    for eo in (0, 1):
+                        ox = to["x1"] if eo == 0 else to["x2"]
+                        oy = to["y1"] if eo == 0 else to["y2"]
+                        if math.hypot(ox - vx, oy - vy) <= 0.05:
+                            fxo = to["x2"] if eo == 0 else to["x1"]
+                            fyo = to["y2"] if eo == 0 else to["y1"]
+                            other_adj.append((to, eo, fxo, fyo))
+                if any(not self._seg_free_mm(nvx, nvy, fxo, fyo, nid, other_lay, float(to["widthMil"]), clr=clr) for to, eo, fxo, fyo in other_adj):
+                    continue
+                # Apply: move via, replace chain with single straight segment, update other_lay endpoints
+                v["x"], v["y"] = round(nvx, 4), round(nvy, 4)
+                for to, eo, _fxo, _fyo in other_adj:
+                    if eo == 0:
+                        to["x1"], to["y1"] = round(nvx, 4), round(nvy, 4)
+                    else:
+                        to["x2"], to["y2"] = round(nvx, 4), round(nvy, 4)
+                drop_set = set(chain_idx[1:])
+                s0 = segs[chain_idx[0]]
+                s0["x1"], s0["y1"], s0["x2"], s0["y2"] = round(px, 4), round(py, 4), round(nvx, 4), round(nvy, 4)
+                self.net_tracks[nid] = [t for idx_s, t in enumerate(segs) if idx_s not in drop_set]
+                segs = self.net_tracks[nid]
+                st["aligned"] += 1
+        return st
+
     def _center_pad_exits(self) -> Dict[str, int]:
         """硬约束：走线必须从焊盘正中线引出/进入。
 
@@ -1669,21 +1805,26 @@ class BoardGridRouter:
             if str(p.get("designator", "")).upper().startswith(("Y", "X"))
             or (p["netId"] in self.crystal_nets and str(p.get("designator", "")).upper().startswith("C"))
         ]
-        # Walk dense perimeter around the crystal keepout island (1.4mm step)
+        # Walk dense perimeter around the crystal keepout island (1.3mm step) with radial offsets
         if self.crystal_keepout_rects:
             kr0 = self.crystal_keepout_rects[-1]
             x0, x1 = float(kr0["x0"]) - 0.45, float(kr0["x1"]) + 0.45
             y0, y1 = float(kr0["y0"]) - 0.45, float(kr0["y1"]) + 0.45
-            step = 1.4
+            step = 1.3
+            offs = (0.0, -0.35, 0.35, -0.7, 0.7)
             x = x0
             while x <= x1 + 0.01:
-                cand_pts.append((x, y0))
-                cand_pts.append((x, y1))
+                for dy in offs:
+                    cand_pts.append((x, y0 + dy))
+                for dy in offs:
+                    cand_pts.append((x, y1 + dy))
                 x += step
             y = y0 + step
             while y < y1 - 0.01:
-                cand_pts.append((x0, y))
-                cand_pts.append((x1, y))
+                for dx in offs:
+                    cand_pts.append((x0 + dx, y))
+                for dx in offs:
+                    cand_pts.append((x1 + dx, y))
                 y += step
         out: List[Dict[str, Any]] = []
         for vx, vy in cand_pts:
@@ -1841,8 +1982,8 @@ class BoardGridRouter:
                                 or self._near_own_pad(nid, vx, vy, lay):
                             st["in_pad"] = st.get("in_pad", 0) + 1
                             continue
-                        # 微短腿（<0.26mm）：直接把两段并成一段，拐角彻底消失
-                        if min(d1[2], d2[2]) <= 0.26:
+                        # 微短腿（<0.26mm）：直接把两段并成一段，拐角彻底消失（不跨焊盘近邻点）
+                        if min(d1[2], d2[2]) <= 0.26 and not self._near_own_pad(nid, vx, vy, lay):
                             _s1, _e1 = segs[si1], None
                             _s2 = segs[si2]
                             far1 = (_s1["x2"], _s1["y2"]) if e1 == 0 else (_s1["x1"], _s1["y1"])
@@ -1860,7 +2001,7 @@ class BoardGridRouter:
 
                         # 斩角：半径逐级降级，先大后小
                         p1 = p2 = None
-                        for fac in (1.0, 0.85, 0.7):
+                        for fac in (1.0, 0.85, 0.7, 0.5, 0.35):
                             d = min(d_base * fac, 0.45 * d1[2], 0.45 * d2[2])
                             if d < d_min:
                                 diag.append("%s L%d (%.2f,%.2f) leg_short d=%.2f<%.2f" % (name, lay, vx, vy, d, d_min))
@@ -3640,6 +3781,10 @@ class BoardGridRouter:
             failed_nids = list(dict.fromkeys(_next_fail))
 
         # --- P9 / P10 / P11: Run BEFORE final DRC repair so any spacing issues are caught & fixed ---
+        try:
+            stage_stats.update({"p9v_" + k: v for k, v in self._align_pad_vias().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p9v_error"] = str(_exc)[:60]
         try:
             stage_stats.update({"p9_" + k: v for k, v in self._center_pad_exits().items()})
         except Exception as _exc:  # noqa: BLE001
