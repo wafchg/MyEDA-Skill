@@ -467,7 +467,13 @@ await eda.dmt_EditorControl.waitForDocumentReady(_tid, 60000);
 const {rects}=__CLI__.args;
 const MM=39.37007874015748;
 async function drc(){ return await eda.pcb_Drc.checkDetailed(); }
-async function violCount(){ const d=await drc(); return (d.violations||[]).length; }
+function splitDrc(d){
+  let nc=0, other=0;
+  for (const v of (d.violations||[])){
+    if (v.errorType==='No Connection') nc++; else other++;
+  }
+  return {nc, other};
+}
 let base=await drc();
 const targets=[];
 for (const v of (base.violations||[])){
@@ -476,16 +482,15 @@ for (const v of (base.violations||[])){
   for (const r of rects){ if (Math.abs(r[0]-x)<=0.8 && Math.abs(r[1]-y)<=0.8){ targets.push(r); break; } }
 }
 const fixed=[];
-let bestN=Number.MAX_SAFE_INTEGER;
-{ const d0=await drc(); bestN=(d0.violations||[]).length; }
+let bestS=splitDrc(base);
 for (const r of targets){
   const [px,py,pw,ph]=r;
   const cw=Math.max(0.0, pw/2-0.3), ch=Math.max(0.0, ph/2-0.3);
   const offs=[[0,0]];
-  for (const fx of [-1,-0.5,0,0.5,1]) for (const fy of [-1,-0.5,0,0.5,1]) {{
+  for (const fx of [-1,-0.5,0,0.5,1]) for (const fy of [-1,-0.5,0,0.5,1]) {
     const o=[fx*cw, fy*ch];
     if (o[0]!==0 || o[1]!==0) offs.push(o);
-  }}
+  }
   let done=false;
   for (const o of offs){
     const vx=px+o[0], vy=py+o[1];
@@ -494,8 +499,8 @@ for (const r of targets){
       created=await eda.pcb_PrimitiveVia.create('GND', vx*MM, vy*MM, 0.3*MM, 0.6*MM, 1, null, null, false);
     }catch(e){ continue; }
     await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
-    const n=await violCount();
-    if (n<bestN){ fixed.push([vx,vy]); bestN=n; done=true; break; }
+    const cur=splitDrc(await drc());
+    if (cur.nc<bestS.nc && cur.other<=bestS.other){ fixed.push([vx,vy]); bestS=cur; done=true; break; }
     try{ await eda.pcb_PrimitiveVia.delete(created.getState_PrimitiveId?created.getState_PrimitiveId():created.id); }catch(e){}
     await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
   }

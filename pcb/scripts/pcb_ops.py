@@ -360,26 +360,21 @@ def apply_pcb_layout(
     const grpRes = await eda.pcb_Document.beginCommandGroup('MyEDA_ApplyPcbLayout');
     const groupId = typeof grpRes === 'string' ? grpRes : (grpRes && grpRes.groupId) ? String(grpRes.groupId) : '';
     try {
-      // 1. Replace existing BOARD_OUTLINE (layer 11) polylines/lines with clean rounded-rect board outline
-      const oldPolys = (await eda.pcb_PrimitivePolyline.getAll()) || [];
-      const outlineIds = [];
-      for (const pl of oldPolys) {
-        if (Number(pl.getState_Layer()) === 11) {
-          outlineIds.push(pl.getState_PrimitiveId());
+      // 1. Replace existing BOARD_OUTLINE (layer 11) polylines/lines with clean rounded-rect board outline (loop until 0)
+      for (let round = 0; round < 5; round++) {
+        const oldPolys = (await eda.pcb_PrimitivePolyline.getAll()) || [];
+        const outlineIds = [];
+        for (const pl of oldPolys) {
+          if (Number(pl.getState_Layer()) === 11) outlineIds.push(pl.getState_PrimitiveId());
         }
-      }
-      if (outlineIds.length > 0) {
-        await eda.pcb_PrimitivePolyline.delete(outlineIds);
-      }
-      const oldLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
-      const outlineLineIds = [];
-      for (const ln of oldLines) {
-        if (Number(ln.getState_Layer()) === 11) {
-          outlineLineIds.push(ln.getState_PrimitiveId());
+        const oldLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+        const outlineLineIds = [];
+        for (const ln of oldLines) {
+          if (Number(ln.getState_Layer()) === 11) outlineLineIds.push(ln.getState_PrimitiveId());
         }
-      }
-      if (outlineLineIds.length > 0) {
-        await eda.pcb_PrimitiveLine.delete(outlineLineIds);
+        if (outlineIds.length === 0 && outlineLineIds.length === 0) break;
+        if (outlineIds.length > 0) await eda.pcb_PrimitivePolyline.delete(outlineIds);
+        if (outlineLineIds.length > 0) await eda.pcb_PrimitiveLine.delete(outlineLineIds);
       }
 
       // Create rounded rectangle on BOARD_OUTLINE (11):
@@ -398,16 +393,17 @@ def apply_pcb_layout(
         throw new Error('BOARD_OUTLINE_CREATE_FAILED');
       }
 
-      // 2. Replace previously created MYEDA_MH* NPTH mechanical mounting holes (never touch schematic components)
-      const allPads = (await eda.pcb_PrimitivePad.getAll()) || [];
-      const oldMhIds = [];
-      for (const pad of allPads) {
-        const pnum = String((pad.getState_PadNumber && pad.getState_PadNumber()) || '');
-        if (/^MYEDA_MH\d+$/i.test(pnum)) {
-          oldMhIds.push(pad.getState_PrimitiveId());
+      // 2. Replace previously created MYEDA_MH* NPTH mechanical mounting holes (loop until 0)
+      for (let round = 0; round < 5; round++) {
+        const allPads = (await eda.pcb_PrimitivePad.getAll()) || [];
+        const oldMhIds = [];
+        for (const pad of allPads) {
+          const pnum = String((pad.getState_PadNumber && pad.getState_PadNumber()) || '');
+          if (/^MYEDA_MH\d+$/i.test(pnum)) {
+            oldMhIds.push(pad.getState_PrimitiveId());
+          }
         }
-      }
-      if (oldMhIds.length > 0) {
+        if (oldMhIds.length === 0) break;
         await eda.pcb_PrimitivePad.delete(oldMhIds);
       }
 
@@ -638,22 +634,26 @@ def apply_pcb_routing(
       let clearedTracks = 0;
       let clearedVias = 0;
       if (clearExisting) {
-        const oldLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
-        const copperLineIds = [];
-        for (const ln of oldLines) {
-          const lay = Number(ln.getState_Layer());
-          if (lay === 1 || lay === 2 || (lay >= 15 && lay <= 44)) {
-            copperLineIds.push(ln.getState_PrimitiveId());
+        // Retry delete until verified 0 (pcb_Primitive*.delete() can silently leave items behind)
+        for (let round = 0; round < 5; round++) {
+          const oldLines = (await eda.pcb_PrimitiveLine.getAll()) || [];
+          const copperLineIds = [];
+          for (const ln of oldLines) {
+            const lay = Number(ln.getState_Layer());
+            if (lay === 1 || lay === 2 || (lay >= 15 && lay <= 44)) {
+              copperLineIds.push(ln.getState_PrimitiveId());
+            }
           }
-        }
-        if (copperLineIds.length > 0) {
-          await eda.pcb_PrimitiveLine.delete(copperLineIds);
-          clearedTracks = copperLineIds.length;
-        }
-        const oldViaIds = (await eda.pcb_PrimitiveVia.getAllPrimitiveId()) || [];
-        if (oldViaIds.length > 0) {
-          await eda.pcb_PrimitiveVia.delete(oldViaIds);
-          clearedVias = oldViaIds.length;
+          const oldViaIds = (await eda.pcb_PrimitiveVia.getAllPrimitiveId()) || [];
+          if (copperLineIds.length === 0 && oldViaIds.length === 0) break;
+          if (copperLineIds.length > 0) {
+            await eda.pcb_PrimitiveLine.delete(copperLineIds);
+            clearedTracks += copperLineIds.length;
+          }
+          if (oldViaIds.length > 0) {
+            await eda.pcb_PrimitiveVia.delete(oldViaIds);
+            clearedVias += oldViaIds.length;
+          }
         }
       }
 
@@ -782,17 +782,20 @@ def apply_gnd_copper_pour(
     }
     try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (e) {}
 
-    // Remove previous MYEDA_GND_* pours
-    const oldPours = (await eda.pcb_PrimitivePour.getAll()) || [];
-    const oldIds = [];
-    for (const p of oldPours) {
-      const pname = String((p.getState_PourName && p.getState_PourName()) || '');
-      if (/^MYEDA_GND_/i.test(pname)) {
-        oldIds.push(p.getState_PrimitiveId());
+    // Remove previous MYEDA_GND_* pours (loop until verified 0)
+    let removedOldPours = 0;
+    for (let round = 0; round < 5; round++) {
+      const oldPours = (await eda.pcb_PrimitivePour.getAll()) || [];
+      const oldIds = [];
+      for (const p of oldPours) {
+        const pname = String((p.getState_PourName && p.getState_PourName()) || '');
+        if (/^MYEDA_GND_/i.test(pname)) {
+          oldIds.push(p.getState_PrimitiveId());
+        }
       }
-    }
-    if (oldIds.length > 0) {
+      if (oldIds.length === 0) break;
       await eda.pcb_PrimitivePour.delete(oldIds);
+      removedOldPours += oldIds.length;
     }
 
     const bx = mm2mil(Number(boardOutline.x) + Number(marginMm));
@@ -830,7 +833,7 @@ def apply_gnd_copper_pour(
 
     return {
       ok: true,
-      removedOldPours: oldIds.length,
+      removedOldPours,
       createdPours,
     };
     """
