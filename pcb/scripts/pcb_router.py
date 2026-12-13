@@ -1234,125 +1234,194 @@ class BoardGridRouter:
             lay = 1 if 0 in pad["layers"] else 2
             px, py = float(pad["x"]), float(pad["y"])
 
-            best = None
+            # 收集该焊盘上所有靠近焊盘中心 (<=0.13mm) 但尚未居中的同层端点
+            cands = []
             for si, t in enumerate(segs):
                 if int(t["layer"]) != lay:
                     continue
                 for end in (0, 1):
                     ex = t["x1"] if end == 0 else t["x2"]
                     ey = t["y1"] if end == 0 else t["y2"]
-                    if abs(ex - px) > 0.13 or abs(ey - py) > 0.13:
+                    if abs(ex - px) <= 0.13 and abs(ey - py) <= 0.13:
+                        d = math.hypot(ex - px, ey - py)
+                        cands.append((d, si, end, ex, ey))
+            if not cands:
+                continue
+            # 按端点坐标分组，支持单端出线和双端直通焊盘（pass-through）
+            groups: Dict[Tuple[float, float], List[Tuple[float, int, int, float, float]]] = {}
+            for item in cands:
+                key = (round(item[3], 3), round(item[4], 3))
+                groups.setdefault(key, []).append(item)
+            for _gkey, gitems in groups.items():
+                ex, ey = gitems[0][3], gitems[0][4]
+                if math.hypot(ex - px, ey - py) <= 0.02:
+                    st["centered"] += len(gitems)
+                    continue
+                if self._at_own_via(nid, ex, ey) or len(gitems) > 2:
+                    st["skip"] += len(gitems)
+                    continue
+                # 确认没有非本组线段也共用 (ex, ey)
+                group_si = {it[1] for it in gitems}
+                _extra_shared = False
+                for si2, _t2 in enumerate(segs):
+                    if int(_t2["layer"]) != lay or si2 in group_si:
                         continue
-                    d = math.hypot(ex - px, ey - py)
-                    if best is None or d < best[0]:
-                        best = (d, si, end, ex, ey)
-            if best is None:
-                continue
-            dist0, si, end, ex, ey = best
-            if dist0 <= 0.02:
-                st["centered"] += 1
-                continue
+                    for _e in (0, 1):
+                        _x = _t2["x1"] if _e == 0 else _t2["x2"]
+                        _y = _t2["y1"] if _e == 0 else _t2["y2"]
+                        if abs(_x - ex) <= 0.02 and abs(_y - ey) <= 0.02:
+                            _extra_shared = True
+                            break
+                    if _extra_shared:
+                        break
+                if _extra_shared:
+                    st["skip"] += len(gitems)
+                    continue
 
-            t = segs[si]
-            fx, fy = (t["x2"], t["y2"]) if end == 0 else (t["x1"], t["y1"])
-            seglen = math.hypot(fx - ex, fy - ey)
-            # 安全保护：若该端点处还有别的段/过孔共用（多分支汇合点），改它会让别的段悬空 -> 跳过
-            _shared = 0
-            for _t2 in segs:
-                if int(_t2["layer"]) != lay or _t2 is t:
-                    continue
-                for _e in (0, 1):
-                    _x = _t2["x1"] if _e == 0 else _t2["x2"]
-                    _y = _t2["y1"] if _e == 0 else _t2["y2"]
-                    if abs(_x - ex) <= 0.02 and abs(_y - ey) <= 0.02:
-                        _shared += 1
-            if _shared or self._at_own_via(nid, ex, ey):
-                st["skip"] += 1
-                continue
-            if seglen < 0.12:
-                st["skip"] += 1
-                continue
-            w = float(t["widthMil"])
-            dxy = 0.0
-            q = None
-            if bool(self.spec.get("orthoOnly", False)):
-                # 正交模式：中心出线后走 L 形两段（直角），不做 45 斜接
-                if abs(fx - ex) < 0.02 and abs(ex - px) > 0.02:
-                    q = (ex, ey)
-                elif abs(fy - ey) < 0.02 and abs(ey - py) > 0.02:
-                    q = (ex, ey)
-                else:
-                    st["skip"] += 1
-                    continue
-                if not self._seg_free_mm(px, py, q[0], q[1], nid, lay, w, clr=clr):
-                    st["skip"] += 1
-                    continue
-                if end == 0:
-                    t["x1"], t["y1"] = q
-                else:
-                    t["x2"], t["y2"] = q
-                segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
-                             "x2": q[0], "y2": q[1], "widthMil": w})
-                st["centered"] += 1
-                continue
-            if abs(fx - ex) < 0.02:            # 原段竖直 → 在对齐焊盘中心 x 的位置折一次
-                dxy = abs(ex - px)
-                if dxy < 0.02:
-                    st["centered"] += 1
-                    continue
-                if seglen < dxy + 0.05:
-                    st["skip"] += 1
-                    continue
-                q = (ex, py + (1.0 if fy > ey else -1.0) * dxy)
-            elif abs(fy - ey) < 0.02:          # 原段水平 → 对齐焊盘中心 y
-                dxy = abs(ey - py)
-                if dxy < 0.02:
-                    st["centered"] += 1
-                    continue
-                if seglen < dxy + 0.05:
-                    st["skip"] += 1
-                    continue
-                q = (px + (1.0 if fx > ex else -1.0) * dxy, ey)
-            else:                              # 原段是 45° 斜段 → 投影到该线上
-                if abs(abs(fx - ex) - abs(fy - ey)) > 0.02:
-                    st["skip"] += 1
-                    continue
-                k = (fy - ey) / (fx - ex)
-                proj = (px - ex) / (fx - ex)
-                if not (-0.6 <= proj < 0.98):
-                    st["skip"] += 1
-                    continue
-                q = (px, ey + (px - ex) * k)
-                if math.hypot(q[0] - px, q[1] - py) < 0.03:
-                    st["centered"] += 1
-                    continue
-                if math.hypot(q[0] - ex, q[1] - ey) > 0.30:
-                    st["skip"] += 1
-                    continue
-                # 允许把斜段沿自身方向"延长"到 q（q 在 E 之前时），再补一段从中心的直桩
-                if end == 0:
-                    t["x1"], t["y1"] = q
-                else:
-                    t["x2"], t["y2"] = q
-                segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
-                             "x2": q[0], "y2": q[1], "widthMil": w})
-                st["centered"] += 1
-                continue
+                for _d0, si, end, ex, ey in gitems:
+                    t = segs[si]
+                    fx, fy = (t["x2"], t["y2"]) if end == 0 else (t["x1"], t["y1"])
+                    seglen = math.hypot(fx - ex, fy - ey)
+                    if seglen < 0.12:
+                        st["skip"] += 1
+                        continue
+                    w = float(t["widthMil"])
+                    dxy = 0.0
+                    q = None
+                    if bool(self.spec.get("orthoOnly", False)):
+                        if abs(fx - ex) < 0.02 and abs(ex - px) > 0.02:
+                            q = (ex, ey)
+                        elif abs(fy - ey) < 0.02 and abs(ey - py) > 0.02:
+                            q = (ex, ey)
+                        else:
+                            st["skip"] += 1
+                            continue
+                        if not self._seg_free_mm(px, py, q[0], q[1], nid, lay, w, clr=clr):
+                            st["skip"] += 1
+                            continue
+                        if end == 0:
+                            t["x1"], t["y1"] = q
+                        else:
+                            t["x2"], t["y2"] = q
+                        segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
+                                     "x2": q[0], "y2": q[1], "widthMil": w})
+                        st["centered"] += 1
+                        continue
 
-            if not self._seg_free_mm(px, py, q[0], q[1], nid, lay, w, clr=clr):
-                st["skip"] += 1
-                continue
-            if not self._seg_free_mm(q[0], q[1], fx, fy, nid, lay, w, clr=clr):
-                st["skip"] += 1
-                continue
-            # E→F 换成 P→Q 与 Q→F
-            if end == 0:
-                t["x1"], t["y1"] = q
-            else:
-                t["x2"], t["y2"] = q
-            segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
-                         "x2": q[0], "y2": q[1], "widthMil": w})
-            st["centered"] += 1
+                    # 辅助：检查 (fx, fy) 是否只连着唯一一条 45° 斜段 t_next，若是则直接把中心线延长/截断到与 t_next 相交（消除 90° 折返角）
+                    def _try_intersect_45(is_vert: bool) -> bool:
+                        adj = []
+                        for si_n, tn in enumerate(segs):
+                            if si_n == si or int(tn["layer"]) != lay:
+                                continue
+                            for en in (0, 1):
+                                nx0 = tn["x1"] if en == 0 else tn["x2"]
+                                ny0 = tn["y1"] if en == 0 else tn["y2"]
+                                if abs(nx0 - fx) <= 0.02 and abs(ny0 - fy) <= 0.02:
+                                    gx0 = tn["x2"] if en == 0 else tn["x1"]
+                                    gy0 = tn["y2"] if en == 0 else tn["y1"]
+                                    adj.append((tn, en, gx0, gy0))
+                        if len(adj) != 1:
+                            return False
+                        tn, en, gx0, gy0 = adj[0]
+                        dxn, dyn = gx0 - fx, gy0 - fy
+                        if abs(dxn) < 0.05 or abs(dyn) < 0.05 or abs(abs(dxn) - abs(dyn)) > 0.03:
+                            return False
+                        sx = 1.0 if dxn > 0 else -1.0
+                        sy = 1.0 if dyn > 0 else -1.0
+                        if is_vert:
+                            qx, qy = px, fy + (px - fx) * (sy / sx)
+                            if (qy - py) * (fy - ey) <= 0 and abs(qy - py) < 0.05:
+                                return False
+                            if (gx0 - qx) * dxn < 0 or math.hypot(gx0 - qx, gy0 - qy) < 0.05:
+                                return False
+                        else:
+                            qx, qy = fx + (py - fy) * (sx / sy), py
+                            if (qx - px) * (fx - ex) <= 0 and abs(qx - px) < 0.05:
+                                return False
+                            if (gy0 - qy) * dyn < 0 or math.hypot(gx0 - qx, gy0 - qy) < 0.05:
+                                return False
+                        if not self._seg_free_mm(px, py, qx, qy, nid, lay, w, clr=clr):
+                            return False
+                        if not self._seg_free_mm(qx, qy, gx0, gy0, nid, lay, float(tn["widthMil"]), clr=clr):
+                            return False
+                        t["x1"], t["y1"], t["x2"], t["y2"] = px, py, qx, qy
+                        if en == 0:
+                            tn["x1"], tn["y1"] = qx, qy
+                        else:
+                            tn["x2"], tn["y2"] = qx, qy
+                        st["centered"] += 1
+                        return True
+
+                    if abs(fx - ex) < 0.02:            # 原段竖直 → 整段移到焊盘中心 x=px
+                        dxy = abs(ex - px)
+                        if dxy < 0.02:
+                            st["centered"] += 1
+                            continue
+                        if _try_intersect_45(True):
+                            continue
+                        if seglen < dxy + 0.05:
+                            st["skip"] += 1
+                            continue
+                        q = (px, fy - (1.0 if fy > ey else -1.0) * dxy)
+                    elif abs(fy - ey) < 0.02:          # 原段水平 → 整段移到焊盘中心 y=py
+                        dxy = abs(ey - py)
+                        if dxy < 0.02:
+                            st["centered"] += 1
+                            continue
+                        if _try_intersect_45(False):
+                            continue
+                        if seglen < dxy + 0.05:
+                            st["skip"] += 1
+                            continue
+                        q = (fx - (1.0 if fx > ex else -1.0) * dxy, py)
+                    else:                              # 原段是 45° 斜段 → 矩形焊盘优先沿长轴中线出线再 45° 折接
+                        pw = float(pad.get("width") or 0.0)
+                        ph = float(pad.get("height") or 0.0)
+                        dxp, dyp = fx - px, fy - py
+                        if ph > pw + 0.05 and abs(dyp) > abs(dxp) + 0.01 and abs(dxp) >= 0.02:
+                            q = (px, fy - (1.0 if dyp > 0 else -1.0) * abs(dxp))
+                        elif pw > ph + 0.05 and abs(dxp) > abs(dyp) + 0.01 and abs(dyp) >= 0.02:
+                            q = (fx - (1.0 if dxp > 0 else -1.0) * abs(dyp), py)
+                        else:
+                            if abs(abs(fx - ex) - abs(fy - ey)) > 0.02:
+                                st["skip"] += 1
+                                continue
+                            k = (fy - ey) / (fx - ex)
+                            proj = (px - ex) / (fx - ex)
+                            if not (-0.6 <= proj < 0.98):
+                                st["skip"] += 1
+                                continue
+                            q = (px, ey + (px - ex) * k)
+                            if math.hypot(q[0] - px, q[1] - py) < 0.03:
+                                st["centered"] += 1
+                                continue
+                            if math.hypot(q[0] - ex, q[1] - ey) > 0.30:
+                                st["skip"] += 1
+                                continue
+                            if end == 0:
+                                t["x1"], t["y1"] = q
+                            else:
+                                t["x2"], t["y2"] = q
+                            segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
+                                         "x2": q[0], "y2": q[1], "widthMil": w})
+                            st["centered"] += 1
+                            continue
+
+                    if not self._seg_free_mm(px, py, q[0], q[1], nid, lay, w, clr=clr):
+                        st["skip"] += 1
+                        continue
+                    if not self._seg_free_mm(q[0], q[1], fx, fy, nid, lay, w, clr=clr):
+                        st["skip"] += 1
+                        continue
+                    if end == 0:
+                        t["x1"], t["y1"] = q
+                    else:
+                        t["x2"], t["y2"] = q
+                    segs.append({"net": t["net"], "layer": lay, "x1": px, "y1": py,
+                                 "x2": q[0], "y2": q[1], "widthMil": w})
+                    st["centered"] += 1
+            continue
         return st
 
     def _route_diff_pairs(self) -> Dict[str, int]:
@@ -3417,10 +3486,7 @@ class BoardGridRouter:
             stage_stats.update({"p8_" + k: v for k, v in self._legalize_corners().items()})
         except Exception as _exc:  # noqa: BLE001
             stage_stats["p8_error"] = 1
-        try:
-            stage_stats.update({"p8x_" + k: v for k, v in self._center_pad_exits().items()})
-        except Exception as _exc:  # noqa: BLE001
-            stage_stats["p8x_error"] = 1
+        # P8x 移到 P8.5 之后（即 P9），避免非格点中心出线触发 P8.5 误判拆网
 
         # --- P8.5: 审计 + 拒收重布 —— 只要某网络还残留直角/锐角，就作废这条网络，
         # 用"只许 45°"的约束重新布一次，直到整板审计为零（用户要求的根治法）。---
@@ -3565,6 +3631,10 @@ class BoardGridRouter:
             stage_stats.update({"p9_" + k: v for k, v in self._center_pad_exits().items()})
         except Exception as _exc:  # noqa: BLE001
             stage_stats["p9_error"] = str(_exc)[:60]
+        try:
+            stage_stats.update({"p9b_" + k: v for k, v in self._legalize_corners().items()})
+        except Exception as _exc:  # noqa: BLE001
+            stage_stats["p9b_error"] = str(_exc)[:60]
         try:
             stage_stats.update({"p10_" + k: v for k, v in self._prune_dangling().items()})
         except Exception as _exc:  # noqa: BLE001
