@@ -1,11 +1,11 @@
 ---
 name: myeda-pcb
-description: MyEDA PCB 模块（当前阶段：源头强绑定原生同步 + 物理分区紧凑布局 + 布局 L2 硬门禁与视觉复核；布线功能待布局验证后接入）。
+description: MyEDA PCB 模块（源头强绑定原生同步 + 物理分区紧凑布局 + 布局 L2 硬门禁 + 45° 双层布线/GND 铺铜/补孔 + 零重叠丝印整理 + 原生 DRC 与视觉复核）。
 ---
 
-# MyEDA PCB 布局模块（L1 + L2 + L3）
+# MyEDA PCB 模块（L1 + L2 + L3）
 
-本模块专注于 **PCB 物理布局阶段**（布线与铺铜暂缓），直接复用 `schematic/scripts/eda_client.py` 的跨进程并发锁与会话复用机制。
+本模块覆盖 **PCB 布局、布线/铺铜与丝印整理全流程**，直接复用 `schematic/scripts/eda_client.py` 的跨进程并发锁与会话复用机制。
 
 ## 核心铁律（必须严格遵守）
 
@@ -47,8 +47,13 @@ description: MyEDA PCB 模块（当前阶段：源头强绑定原生同步 + 物
    python pcb/scripts/pcb_pipeline.py layout --project <xxx.eprj3> --spec pcb_layout_spec.json --out <out_dir>
    ```
    用 `read_file` 查看 `<out_dir>/*_pcb_layout.png` 做布局视觉复核。
-5. **Step 2~5（自研 45° 双层布线 + 顶/底层 GND 铺铜 + 残余 GND 补孔 + 缝合过孔 + 终审 DRC）**：
+5. **Step 2~5（自研 45° 双层布线 + 共线电源母线 + 顶/底层 GND 铺铜 + 残余 GND 补孔 + 缝合过孔 + 终审 DRC）**：
    ```bash
    python pcb/scripts/pcb_pipeline.py route --project <xxx.eprj3> --out <out_dir> [--route-spec pcb_route_spec.json]
    ```
    用 `read_file` 查看 `<out_dir>/*_pcb_routed.png` 与 `pcb_route_report.json` 复核最终走线、铺铜与 DRC 结果。
+6. **Step 6（零重叠丝印位号整理，绝不移动封装位置）**：
+   ```bash
+   python pcb/scripts/pcb_pipeline.py silkscreen --project <xxx.eprj3> --out <out_dir>
+   ```
+   用 `read_file` 查看 `<out_dir>/*_pcb_silkscreen.png` 与 `pcb_silkscreen_report.json` 复核位号对齐与归属。
